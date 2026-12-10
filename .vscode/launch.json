@@ -1,0 +1,13 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run BriefReady (Python)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/briefready.py",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}
