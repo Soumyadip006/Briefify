@@ -155,11 +155,11 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
         pass
 
 
-def find_available_port(preferred_port: int = 8000) -> int:
+def find_available_port(preferred_port: int = 8000, host: str = "127.0.0.1") -> int:
     for port in range(preferred_port, preferred_port + 20):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             try:
-                sock.bind(("127.0.0.1", port))
+                sock.bind((host, port))
                 return port
             except OSError:
                 continue
@@ -171,20 +171,34 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run BriefReady Python + React/Three.js application.")
-    parser.add_argument("--port", type=int, default=8000, help="Preferred local port (default: 8000)")
+    env_port = os.environ.get("PORT", "").strip()
+    in_cloud = bool(env_port)
+    default_port = int(env_port) if env_port.isdigit() else 8000
+    default_host = os.environ.get("HOST") or ("0.0.0.0" if in_cloud else "127.0.0.1")
+
+    parser = argparse.ArgumentParser(description="Run Briefify Python + React/Three.js application.")
+    parser.add_argument("--host", type=str, default=default_host, help="Host interface to bind (default: 127.0.0.1 locally, 0.0.0.0 when PORT is set)")
+    parser.add_argument("--port", type=int, default=None, help="Port to listen on (defaults to $PORT env var or 8000)")
     parser.add_argument("--no-browser", action="store_true", help="Do not automatically open the browser")
     args = parser.parse_args()
 
-    port = find_available_port(args.port)
-    server = ReusableThreadingHTTPServer(("127.0.0.1", port), BriefReadyHandler)
+    host = args.host
+    if args.port is not None:
+        port = find_available_port(args.port, host=host)
+    elif env_port.isdigit():
+        # Cloud hosts require binding the exact $PORT assigned by the platform
+        port = default_port
+    else:
+        port = find_available_port(8000, host=host)
+
+    server = ReusableThreadingHTTPServer((host, port), BriefReadyHandler)
     actual_port = server.server_address[1]
-    url = f"http://127.0.0.1:{actual_port}/"
+    url = f"http://{host}:{actual_port}/"
 
     print(f"BriefReady running at {url}")
     print("Press Ctrl+C (or Stop Debugging in VS Code) to exit.")
 
-    if not args.no_browser:
+    if not args.no_browser and not in_cloud and host != "0.0.0.0":
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     try:
