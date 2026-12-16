@@ -21,6 +21,12 @@ from collections import Counter
 from datetime import datetime, timezone
 
 from training_data import TRAINING_CORPUS
+from security import (
+    contains_high_entropy_secret,
+    has_attack_payload,
+    redact_secrets,
+    sanitize_plain_text,
+)
 
 try:
     import numpy as np
@@ -139,7 +145,12 @@ def tokenize_features(text: str) -> list[str]:
 class BriefMLClassifier:
     """Dual-Head Brain: Adam-trained Softmax + Associative Cosine Prototype Memory."""
 
-    def __init__(self, corpus: list[tuple[str, str]] | None = None, load_saved: bool = True) -> None:
+    def __init__(
+        self,
+        corpus: list[tuple[str, str]] | None = None,
+        load_saved: bool = True,
+        weights: list[float] | None = None,
+    ) -> None:
         self.classes = CLASSES
         self.class_to_idx = {c: i for i, c in enumerate(self.classes)}
         self.vocab: dict[str, int] = {}
@@ -149,10 +160,12 @@ class BriefMLClassifier:
         self.prototypes = None
         self.exemplars_X = None
         self.exemplars_y = None
+        self.exemplars_w = None
         self.meta: dict = {
             "corpusSize": len(corpus or TRAINING_CORPUS),
             "cvAccuracy": None,
             "macroF1": None,
+            "classMargins": {},
             "loadedFromDisk": False,
         }
 
@@ -160,7 +173,7 @@ class BriefMLClassifier:
             if self._load_brain():
                 return
 
-        self.fit(corpus or TRAINING_CORPUS)
+        self.fit(corpus or TRAINING_CORPUS, weights=weights)
 
     def _vectorize_batch(self, texts: list[str]):
         n_docs = len(texts)
@@ -177,13 +190,41 @@ class BriefMLClassifier:
                 X[row] /= norm
         return X
 
-    def fit(self, corpus: list[tuple[str, str]]) -> None:
+    def _compute_class_margins(self, X, y, W, b, P) -> dict[str, float]:
+        if not HAS_NUMPY or X is None or y is None or len(X) == 0:
+            return {}
+        logits = X @ W + b
+        logits -= np.max(logits, axis=1, keepdims=True)
+        exp_l = np.exp(logits)
+        s_probs = exp_l / np.sum(exp_l, axis=1, keepdims=True)
+
+        p_scores = (X @ P.T) * 14.0
+        p_scores -= np.max(p_scores, axis=1, keepdims=True)
+        exp_p = np.exp(p_scores)
+        p_probs = exp_p / np.sum(exp_p, axis=1, keepdims=True)
+
+        blended = 0.74 * s_probs + 0.26 * p_probs
+        sorted_p = np.sort(blended, axis=1)
+        row_margins = sorted_p[:, -1] - sorted_p[:, -2]
+        out: dict[str, float] = {}
+        for c_idx, cls_name in enumerate(self.classes):
+            mask = y == c_idx
+            if np.any(mask):
+                out[cls_name] = round(float(np.mean(row_margins[mask])), 4)
+        return out
+
+    def fit(self, corpus: list[tuple[str, str]], weights: list[float] | None = None) -> None:
         tokenized = [tokenize_features(text) for text, _ in corpus]
         doc_freq: Counter[str] = Counter()
         for feats in tokenized:
             doc_freq.update(set(feats))
 
         n_docs = len(corpus)
+        sample_weights = [
+            max(0.1, float(weights[i])) if (weights is not None and i < len(weights) and weights[i] is not None) else 1.0
+            for i in range(n_docs)
+        ]
+
         # Keep words/signals with df >= 1, and char 4-grams with df >= 2 to prevent noise bloat
         vocab_items = sorted(
             tok for tok, df in doc_freq.items() if (not tok.startswith("c4:") or df >= 2)
@@ -195,18 +236,20 @@ class BriefMLClassifier:
         if HAS_NUMPY:
             X = self._vectorize_batch([t for t, _ in corpus])
             y = np.array([self.class_to_idx[label] for _, label in corpus], dtype=np.int64)
+            w_arr = np.array(sample_weights, dtype=np.float64)
+            weight_sum = float(np.sum(w_arr)) or float(n_docs)
             n_classes = len(self.classes)
             Y_onehot = np.eye(n_classes)[y]
 
-            # Head 1: L2-regularized Multinomial Softmax via Adam + Cosine LR Decay
+            # Head 1: Weighted L2-regularized Multinomial Softmax via Adam + Cosine LR Decay
             W = np.zeros((n_feats, n_classes), dtype=np.float64)
             b = np.zeros(n_classes, dtype=np.float64)
             mW, vW = np.zeros_like(W), np.zeros_like(W)
             mb, vb = np.zeros_like(b), np.zeros_like(b)
             beta1, beta2, eps = 0.9, 0.999, 1e-8
-            epochs = 220
-            base_lr = 0.08
-            l2 = 0.00045
+            epochs = 250
+            base_lr = 0.09
+            l2 = 0.00018
 
             for step in range(1, epochs + 1):
                 lr = base_lr * 0.5 * (1.0 + math.cos(math.pi * step / epochs)) + 0.002
@@ -214,7 +257,7 @@ class BriefMLClassifier:
                 logits -= np.max(logits, axis=1, keepdims=True)
                 exp_logits = np.exp(logits)
                 probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
-                diff = (probs - Y_onehot) / n_docs
+                diff = ((probs - Y_onehot) * w_arr[:, None]) / weight_sum
 
                 gW = X.T @ diff + l2 * W
                 gb = np.sum(diff, axis=0)
@@ -232,12 +275,12 @@ class BriefMLClassifier:
                 W -= lr * mW_hat / (np.sqrt(vW_hat) + eps)
                 b -= lr * mb_hat / (np.sqrt(vb_hat) + eps)
 
-            # Head 2: Class Prototype Memory (L2-normalized class centroids)
+            # Head 2: Weighted Class Prototype Memory (L2-normalized class centroids)
             P = np.zeros((n_classes, n_feats), dtype=np.float64)
             for c_idx in range(n_classes):
                 mask = y == c_idx
                 if np.any(mask):
-                    centroid = np.mean(X[mask], axis=0)
+                    centroid = np.average(X[mask], axis=0, weights=w_arr[mask])
                     norm = np.linalg.norm(centroid)
                     if norm > 0:
                         P[c_idx] = centroid / norm
@@ -247,14 +290,17 @@ class BriefMLClassifier:
             self.prototypes = P
             self.exemplars_X = X
             self.exemplars_y = y
+            self.exemplars_w = w_arr
             self.meta["corpusSize"] = n_docs
+            self.meta["classMargins"] = self._compute_class_margins(X, y, W, b, P)
         else:
             n_classes = len(self.classes)
             centroids = [[0.0] * n_feats for _ in range(n_classes)]
-            counts_cls = [0] * n_classes
-            for feats, (_, label) in zip(tokenized, corpus):
+            weight_totals = [0.0] * n_classes
+            for idx_doc, (feats, (_, label)) in enumerate(zip(tokenized, corpus)):
                 c_idx = self.class_to_idx[label]
-                counts_cls[c_idx] += 1
+                w_doc = sample_weights[idx_doc]
+                weight_totals[c_idx] += w_doc
                 tf = Counter(feats)
                 vec = [0.0] * n_feats
                 norm_sq = 0.0
@@ -267,17 +313,23 @@ class BriefMLClassifier:
                 norm = math.sqrt(norm_sq) or 1.0
                 for col, val in enumerate(vec):
                     if val:
-                        centroids[c_idx][col] += val / norm
+                        centroids[c_idx][col] += (val / norm) * w_doc
             for c_idx in range(n_classes):
-                cnt = counts_cls[c_idx] or 1
+                cnt = weight_totals[c_idx] or 1.0
                 centroids[c_idx] = [v / cnt for v in centroids[c_idx]]
             self.weights = centroids
             self.bias = [0.0] * n_classes
             self.prototypes = centroids
+            self.meta["classMargins"] = {}
 
     def save_brain(self, cv_accuracy: float | None = None, macro_f1: float | None = None) -> None:
         if not HAS_NUMPY:
             return
+        ex_w = (
+            self.exemplars_w
+            if self.exemplars_w is not None
+            else np.ones(len(self.exemplars_y) if self.exemplars_y is not None else 0, dtype=np.float64)
+        )
         np.savez_compressed(
             BRAIN_WEIGHTS_PATH,
             weights=self.weights,
@@ -285,6 +337,7 @@ class BriefMLClassifier:
             prototypes=self.prototypes,
             exemplars_X=self.exemplars_X,
             exemplars_y=self.exemplars_y,
+            exemplars_w=ex_w,
             idf=np.array(self.idf, dtype=np.float64),
         )
         self.meta.update(
@@ -293,6 +346,7 @@ class BriefMLClassifier:
                 "vocabSize": len(self.vocab),
                 "cvAccuracy": round(cv_accuracy, 4) if cv_accuracy is not None else self.meta.get("cvAccuracy"),
                 "macroF1": round(macro_f1, 4) if macro_f1 is not None else self.meta.get("macroF1"),
+                "classMargins": self.meta.get("classMargins", {}),
                 "classes": self.classes,
                 "vocab": self.vocab,
             }
@@ -314,11 +368,24 @@ class BriefMLClassifier:
             self.prototypes = data["prototypes"]
             self.exemplars_X = data["exemplars_X"] if "exemplars_X" in data else None
             self.exemplars_y = data["exemplars_y"] if "exemplars_y" in data else None
+            if "exemplars_w" in data:
+                self.exemplars_w = data["exemplars_w"]
+            elif self.exemplars_y is not None:
+                self.exemplars_w = np.ones(len(self.exemplars_y), dtype=np.float64)
+            else:
+                self.exemplars_w = None
+
+            class_margins = meta.get("classMargins")
+            if not isinstance(class_margins, dict) or not class_margins:
+                class_margins = self._compute_class_margins(
+                    self.exemplars_X, self.exemplars_y, self.weights, self.bias, self.prototypes
+                )
             self.meta = {
                 "corpusSize": meta.get("corpusSize", len(TRAINING_CORPUS)),
                 "vocabSize": meta.get("vocabSize", len(self.vocab)),
                 "cvAccuracy": meta.get("cvAccuracy"),
                 "macroF1": meta.get("macroF1"),
+                "classMargins": class_margins,
                 "loadedFromDisk": True,
             }
             return True
@@ -350,6 +417,8 @@ class BriefMLClassifier:
 
             if self.exemplars_X is not None and self.exemplars_y is not None and len(self.exemplars_X) > 0:
                 sims = self.exemplars_X @ x
+                if self.exemplars_w is not None and len(self.exemplars_w) == len(self.exemplars_X):
+                    sims = sims * np.where(self.exemplars_w > 1.0, 1.05, 1.0)
                 n_classes = len(self.classes)
                 ex_scores = np.zeros(n_classes, dtype=np.float64)
                 for c_idx in range(n_classes):
@@ -398,13 +467,25 @@ def load_learned_memory() -> list[dict]:
         with open(LEARNED_MEMORY_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, list):
-            return [
-                x for x in data
-                if isinstance(x, dict) and x.get("text") and x.get("label") in CLASSES
-            ]
+            normalized = []
+            for x in data:
+                if isinstance(x, dict) and x.get("text") and x.get("label") in CLASSES:
+                    entry = dict(x)
+                    entry["weight"] = float(x.get("weight", 1.0) or 1.0)
+                    normalized.append(entry)
+            return normalized
     except Exception:
         pass
     return []
+
+
+def get_suppressed_filler_quotes() -> set[str]:
+    """Return lowercase phrases explicitly marked by the user as conversational-filler."""
+    return {
+        entry["text"].strip().lower()
+        for entry in load_learned_memory()
+        if entry.get("label") == "conversational-filler"
+    }
 
 
 def _save_learned_memory(entries: list[dict]) -> None:
@@ -423,52 +504,97 @@ def get_ml_model() -> BriefMLClassifier:
 def get_brain_info() -> dict:
     model = get_ml_model()
     learned = load_learned_memory()
+    user_correction_count = sum(
+        1
+        for entry in learned
+        if entry.get("source") in ("user_correction", "user-teach", "resolve-feedback")
+        or float(entry.get("weight", 1.0)) > 1.0
+    )
     return {
         "baseCorpusSize": len(TRAINING_CORPUS),
         "learnedCount": len(learned),
+        "userCorrectionCount": user_correction_count,
         "corpusSize": model.meta.get("corpusSize", len(TRAINING_CORPUS) + len(learned)),
         "vocabSize": model.meta.get("vocabSize", len(model.vocab)),
         "cvAccuracy": model.meta.get("cvAccuracy"),
         "macroF1": model.meta.get("macroF1"),
+        "classMargins": model.meta.get("classMargins", {}),
         "loadedFromDisk": model.meta.get("loadedFromDisk", False),
         "hasNumpy": HAS_NUMPY,
-        "recentLearned": learned[-6:][::-1],
+        "recentLearned": [
+            {**entry, "text": redact_secrets(entry.get("text", ""))}
+            for entry in learned[-6:][::-1]
+        ],
     }
 
 
-def learn_and_retrain(candidates: list[tuple[str, str, str]]) -> dict:
-    """Absorb validated new examples into experience memory and self-retrain with anchor replay."""
+def learn_and_retrain(candidates: list[tuple]) -> dict:
+    """Absorb validated new examples (or weighted user corrections) into memory and retrain."""
     global _MODEL_INSTANCE
     with _TRAIN_LOCK:
         learned = load_learned_memory()
-        seen = {t.strip().lower() for t, _ in TRAINING_CORPUS}
-        seen.update(entry["text"].strip().lower() for entry in learned)
+        base_texts = {t.strip().lower() for t, _ in TRAINING_CORPUS}
+        learned_by_key = {entry["text"].strip().lower(): idx for idx, entry in enumerate(learned)}
 
         added_items = []
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-        for raw_text, label, source in candidates:
+        for item in candidates[:50]:
+            if not item or len(item) < 3:
+                continue
+            raw_text, label, source = item[0], item[1], item[2]
+            raw_weight = item[3] if len(item) > 3 else None
             if label not in CLASSES:
                 continue
-            cleaned = (raw_text or "").strip()
-            if len(cleaned) < 6 or len(cleaned) > 280:
+            cleaned = sanitize_plain_text(raw_text, max_len=280)
+            if len(cleaned) < 4 or len(cleaned) > 280:
                 continue
+            if contains_high_entropy_secret(cleaned) or has_attack_payload(cleaned):
+                continue
+
+            is_user_corr = source in ("user_correction", "user-teach")
+            try:
+                parsed_w = float(raw_weight) if raw_weight is not None else (2.0 if is_user_corr else 1.0)
+                if not math.isfinite(parsed_w):
+                    parsed_w = 2.0 if is_user_corr else 1.0
+                weight = min(3.0, max(0.5, parsed_w))
+            except (TypeError, ValueError):
+                weight = 2.0 if is_user_corr else 1.0
+
             key = cleaned.lower()
-            if key in seen:
+            if key in learned_by_key:
+                existing_idx = learned_by_key[key]
+                existing_entry = learned[existing_idx]
+                if not is_user_corr or (existing_entry.get("label") == label and float(existing_entry.get("weight", 1.0)) == weight):
+                    continue
+                updated = {
+                    "text": cleaned,
+                    "label": label,
+                    "source": source,
+                    "weight": weight,
+                    "timestamp": now_iso,
+                }
+                learned[existing_idx] = updated
+                added_items.append(updated)
                 continue
-            # Avoid poisoning concrete pillar classes with conversational filler or vague modifiers
-            if label not in ("unclear-ambiguous", "conversational-filler") and (
+
+            if key in base_texts and not is_user_corr:
+                continue
+
+            # Avoid poisoning concrete pillar classes during passive auto-learning; allow explicit user supervision
+            if not is_user_corr and label not in ("unclear-ambiguous", "conversational-filler") and (
                 _VAGUE_SIGNAL_RE.search(cleaned) or _DEFERRED_TRAP_RE.search(cleaned)
             ):
                 continue
 
-            seen.add(key)
             entry = {
                 "text": cleaned,
                 "label": label,
                 "source": source,
+                "weight": weight,
                 "timestamp": now_iso,
             }
+            learned_by_key[key] = len(learned)
             learned.append(entry)
             added_items.append(entry)
 
@@ -480,12 +606,13 @@ def learn_and_retrain(candidates: list[tuple[str, str, str]]) -> dict:
 
         _save_learned_memory(learned)
         combined_corpus = list(TRAINING_CORPUS) + [(e["text"], e["label"]) for e in learned]
+        combined_weights = [1.0] * len(TRAINING_CORPUS) + [float(e.get("weight", 1.0)) for e in learned]
 
         prev_model = get_ml_model()
         cv_acc = prev_model.meta.get("cvAccuracy")
         macro_f1 = prev_model.meta.get("macroF1")
 
-        new_model = BriefMLClassifier(corpus=combined_corpus, load_saved=False)
+        new_model = BriefMLClassifier(corpus=combined_corpus, load_saved=False, weights=combined_weights)
         new_model.save_brain(cv_accuracy=cv_acc, macro_f1=macro_f1)
         new_model.meta["loadedFromDisk"] = True
         _MODEL_INSTANCE = new_model
@@ -506,6 +633,8 @@ def auto_learn_from_analysis(brief_result: dict) -> dict:
         ml_conf = item.get("mlConfidence")
         if not quote or pillar not in CLASSES or len(quote) < 10:
             continue
+        if contains_high_entropy_secret(quote) or has_attack_payload(quote):
+            continue
         # Learn from deterministic/Gemini discoveries or high-confidence ML discoveries
         if ml_conf is None or ml_conf >= 0.65:
             candidates.append((quote, pillar, "auto-prompt"))
@@ -515,6 +644,8 @@ def auto_learn_from_analysis(brief_result: dict) -> dict:
         ml_conf = item.get("mlConfidence")
         category = item.get("category")
         if not quote or len(quote) < 10:
+            continue
+        if contains_high_entropy_secret(quote) or has_attack_payload(quote):
             continue
         if category == "Deferred Scope" or (ml_conf is not None and ml_conf >= 0.70):
             candidates.append((quote, "unclear-ambiguous", "auto-prompt"))
@@ -545,9 +676,9 @@ def reset_learned_memory() -> dict:
 
 
 def split_candidate_clauses(input_text: str) -> list[tuple[int, int, str]]:
-    """Split text into verbatim clause spans (start, end, text) preserving decimal numbers."""
+    """Split text into verbatim clause spans (start, end, text) preserving decimals, domains & emails."""
     clauses: list[tuple[int, int, str]] = []
-    parts = re.finditer(r"(?:[^\n.;!?]|(?<=\d)\.(?=\d))+", input_text)
+    parts = re.finditer(r"(?:[^\n.;!?]|(?<=[A-Za-z0-9])\.(?=[a-z0-9]))+", input_text)
     for m in parts:
         raw = m.group(0)
         trimmed = raw.strip()
@@ -662,7 +793,7 @@ def ml_extract_supplementary_findings(
                 )
             continue
 
-        if not has_vague_words and confidence >= 0.52 and margin >= 0.18:
+        if not has_vague_words and confidence >= 0.45 and margin >= 0.18:
             pillar_labels = {
                 "pages-scope": ("Pages / Scope (ML)", f"Build {sub_text}"),
                 "features-functionality": ("Feature (ML)", sub_text),

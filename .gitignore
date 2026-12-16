@@ -3,3 +3,13 @@ __pycache__/
 .pytest_cache/
 frontend/node_modules/
 learned_memory.json
+projects_store.db
+projects_store.db-wal
+projects_store.db-shm
+.env
+.env.*
+*.pem
+*.key
+*.sqlite*
+*.log
+.DS_Store

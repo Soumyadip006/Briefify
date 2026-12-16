@@ -1,5 +1,10 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { soundFx } from '../utils/soundFx';
+
+function shortestAngleDelta(fromDeg, toDeg) {
+  const diff = (toDeg - fromDeg) % 360;
+  return ((diff + 540) % 360) - 180;
+}
 
 function polarToCartesian(cx, cy, r, angleDeg) {
   const rad = ((angleDeg - 90) * Math.PI) / 180;
@@ -29,34 +34,102 @@ export default function RadialWheelNav({
   tabs,
   activeSlot,
   onSelectSlot,
+  projectTitle = '',
+  resolvedCount = 0,
 }) {
   const [hoveredId, setHoveredId] = useState(null);
   const [closingId, setClosingId] = useState(null);
-  const sweepAngleRef = useRef(null);
+  const [arcDeg, setArcDeg] = useState(null);
+  const arcDegRef = useRef(null);
+  const animFrameRef = useRef(null);
+  const hideTimerRef = useRef(null);
+  const wasHiddenRef = useRef(true);
 
-  const cx = 190;
-  const cy = 190;
-  const rHub = 53;
-  const rInner = 64;
-  const rOuter = 158;
+  const cx = 230;
+  const cy = 230;
+  const rHub = 64;
+  const rInner = 78;
+  const rOuter = 198;
   const sliceAngle = 360 / tabs.length;
-  const gapDeg = 4.8;
+  const gapDeg = 4.6;
   const halfSpan = sliceAngle / 2 - gapDeg / 2;
 
   const hoveredIdx = tabs.findIndex((t) => t.id === hoveredId);
   const activeIdx = tabs.findIndex((t) => t.id === activeSlot);
   const targetIdx = hoveredIdx !== -1 ? hoveredIdx : activeIdx;
+  const targetDeg = targetIdx !== -1 ? targetIdx * sliceAngle : null;
 
-  // Glide inner hub indicator arc smoothly to the hovered/active slice
-  if (targetIdx !== -1) {
-    const targetDeg = targetIdx * sliceAngle;
-    if (sweepAngleRef.current === null) {
-      sweepAngleRef.current = targetDeg;
-    } else {
-      const delta = ((targetDeg - sweepAngleRef.current + 540) % 360) - 180;
-      sweepAngleRef.current += delta;
+  // Glide inner hub indicator arc strictly along shortest angular path via rAF
+  // (avoids CSS SVG transform: rotate(360deg) wrapping/back-spin in Chromium)
+  useEffect(() => {
+    if (hideTimerRef.current) {
+      clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
     }
-  }
+
+    if (targetDeg === null) {
+      hideTimerRef.current = setTimeout(() => {
+        wasHiddenRef.current = true;
+      }, 190);
+      return () => {
+        if (hideTimerRef.current) {
+          clearTimeout(hideTimerRef.current);
+          hideTimerRef.current = null;
+        }
+      };
+    }
+
+    if (animFrameRef.current) {
+      cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+    }
+
+    if (arcDegRef.current === null || wasHiddenRef.current) {
+      wasHiddenRef.current = false;
+      const snapped = ((targetDeg % 360) + 360) % 360;
+      arcDegRef.current = snapped;
+      setArcDeg(snapped);
+      return undefined;
+    }
+
+    const startDeg = arcDegRef.current;
+    const delta = shortestAngleDelta(startDeg, targetDeg);
+    if (Math.abs(delta) < 0.05) {
+      const normalized = ((targetDeg % 360) + 360) % 360;
+      arcDegRef.current = normalized;
+      setArcDeg(normalized);
+      return undefined;
+    }
+
+    const durationMs = 210;
+    const startTime = performance.now();
+
+    const step = (now) => {
+      const t = Math.min(1, (now - startTime) / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const current = startDeg + delta * eased;
+      arcDegRef.current = current;
+      setArcDeg(current);
+
+      if (t < 1) {
+        animFrameRef.current = requestAnimationFrame(step);
+      } else {
+        const settled = ((targetDeg % 360) + 360) % 360;
+        arcDegRef.current = settled;
+        setArcDeg(settled);
+        animFrameRef.current = null;
+      }
+    };
+
+    animFrameRef.current = requestAnimationFrame(step);
+
+    return () => {
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
+    };
+  }, [targetDeg]);
 
   const hoveredTab = hoveredIdx !== -1 ? tabs[hoveredIdx] : null;
   const activeTab = activeIdx !== -1 ? tabs[activeIdx] : null;
@@ -85,7 +158,7 @@ export default function RadialWheelNav({
     <div className="radial-wheel-stage">
       <svg
         className="radial-wheel-svg"
-        viewBox="0 0 380 380"
+        viewBox="0 0 460 460"
         role="tablist"
         aria-label="Brief Workspace Tabs"
       >
@@ -123,11 +196,11 @@ export default function RadialWheelNav({
 
           // Outward radial unit vector for smooth video-style pop-out on hover
           const midRad = ((midAngle - 90) * Math.PI) / 180;
-          const liftPx = lit ? 9.5 : 0;
+          const liftPx = lit ? 11 : 0;
           const liftX = (Math.cos(midRad) * liftPx).toFixed(2);
           const liftY = (Math.sin(midRad) * liftPx).toFixed(2);
 
-          const labelPos = polarToCartesian(cx, cy, (rInner + rOuter) / 2 + 1, midAngle);
+          const labelPos = polarToCartesian(cx, cy, (rInner + rOuter) / 2 + 2, midAngle);
           const sectorPath = describeSectorPath(cx, cy, rInner, rOuter, startAngle, endAngle);
           const hitPath = describeSectorPath(cx, cy, rHub, rOuter + 14, centerAngle - sliceAngle / 2, centerAngle + sliceAngle / 2);
 
@@ -199,11 +272,11 @@ export default function RadialWheelNav({
 
                   <text
                     x={labelPos.x}
-                    y={labelPos.y - 7}
+                    y={labelPos.y - 8}
                     textAnchor="middle"
                     dominantBaseline="central"
                     fill={lit ? '#ffffff' : '#d4d4d8'}
-                    fontSize="12"
+                    fontSize="13.5"
                     fontWeight="700"
                     style={{
                       pointerEvents: 'none',
@@ -215,11 +288,11 @@ export default function RadialWheelNav({
                   </text>
                   <text
                     x={labelPos.x}
-                    y={labelPos.y + 11}
+                    y={labelPos.y + 12}
                     textAnchor="middle"
                     dominantBaseline="central"
                     fill={lit ? '#ffffff' : tab.accent}
-                    fontSize="11.5"
+                    fontSize="12.5"
                     fontWeight="800"
                     fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                     style={{
@@ -236,12 +309,11 @@ export default function RadialWheelNav({
         })}
 
         {/* Gliding Inner Air-Gap Pointer Arc (rotates smoothly toward hovered slice) */}
-        {sweepAngleRef.current !== null && (
+        {arcDeg !== null && (
           <g
             className="sweep-wedge-layer"
+            transform={`rotate(${arcDeg.toFixed(2)} ${cx} ${cy})`}
             style={{
-              transform: `rotate(${sweepAngleRef.current}deg)`,
-              transformOrigin: `${cx}px ${cy}px`,
               opacity: hasHighlight && !closingId ? 1 : 0,
             }}
           >
@@ -275,10 +347,10 @@ export default function RadialWheelNav({
             <>
               <text
                 x={cx}
-                y={cy - 17}
+                y={cy - 20}
                 textAnchor="middle"
                 fill={highlightColor}
-                fontSize="10"
+                fontSize="11"
                 fontWeight="800"
                 letterSpacing="0.1em"
                 style={{ pointerEvents: 'none', textTransform: 'uppercase' }}
@@ -290,7 +362,7 @@ export default function RadialWheelNav({
                 y={cy + 3}
                 textAnchor="middle"
                 fill="#ffffff"
-                fontSize="14.5"
+                fontSize="16"
                 fontWeight="800"
                 style={{ pointerEvents: 'none' }}
               >
@@ -298,10 +370,10 @@ export default function RadialWheelNav({
               </text>
               <text
                 x={cx}
-                y={cy + 21}
+                y={cy + 24}
                 textAnchor="middle"
                 fill="#94a3b8"
-                fontSize="10.5"
+                fontSize="11.5"
                 fontWeight="600"
                 style={{ pointerEvents: 'none' }}
               >
@@ -313,27 +385,27 @@ export default function RadialWheelNav({
               {/* Clean Center Hub Emblem (video-style neutral core, no percentage!) */}
               <circle
                 cx={cx}
-                cy={cy - 10}
-                r="11"
+                cy={cy - 12}
+                r="13"
                 fill="none"
                 stroke="#2dd4bf"
-                strokeWidth="1.8"
+                strokeWidth="2"
                 opacity="0.85"
                 style={{ pointerEvents: 'none' }}
               />
               <circle
                 cx={cx}
-                cy={cy - 10}
-                r="3.5"
+                cy={cy - 12}
+                r="4.2"
                 fill="#2dd4bf"
                 style={{ pointerEvents: 'none' }}
               />
               <text
                 x={cx}
-                y={cy + 14}
+                y={cy + 16}
                 textAnchor="middle"
                 fill="#f1f5f9"
-                fontSize="12.5"
+                fontSize="14"
                 fontWeight="800"
                 letterSpacing="0.04em"
                 style={{ pointerEvents: 'none' }}
@@ -342,14 +414,18 @@ export default function RadialWheelNav({
               </text>
               <text
                 x={cx}
-                y={cy + 29}
+                y={cy + 33}
                 textAnchor="middle"
                 fill="#94a3b8"
-                fontSize="10"
+                fontSize="10.5"
                 fontWeight="600"
                 style={{ pointerEvents: 'none' }}
               >
-                Hover a tab
+                {resolvedCount > 0
+                  ? `${resolvedCount} resolved`
+                  : projectTitle
+                  ? projectTitle.slice(0, 14)
+                  : 'Hover a tab'}
               </text>
             </>
           )}

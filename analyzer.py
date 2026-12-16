@@ -1,12 +1,11 @@
 """Deterministic rule-based NLP analyzer and optional Gemini 2.5 Flash client for BriefReady."""
-
 import json
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from ml_engine import ml_extract_supplementary_findings
+from ml_engine import get_suppressed_filler_quotes, ml_extract_supplementary_findings
 
 SIX_PILLARS = [
     {
@@ -46,6 +45,144 @@ SIX_PILLARS = [
         "defaultQuestion": "What are the launch acceptance criteria (hosting target, devices/browsers to test, and sign-off checks)?",
     },
 ]
+
+DOMAIN_PROFILES = [
+    {
+        "id": "general",
+        "label": "General Software",
+        "shortLabel": "General",
+        "description": "Balanced 6-pillar audit for general websites and custom software.",
+    },
+    {
+        "id": "web-saas",
+        "label": "Web / SaaS App",
+        "shortLabel": "Web / SaaS",
+        "description": "Tailored for multi-tenant RBAC, SSO/API integrations, billing tiers, and CI/CD hosting.",
+    },
+    {
+        "id": "mobile-app",
+        "label": "Mobile App (iOS/Android)",
+        "shortLabel": "Mobile App",
+        "description": "Tailored for iOS/Android targets, App Store/Play Store builds, push notifications, and offline sync.",
+    },
+    {
+        "id": "ui-ux",
+        "label": "UI/UX Design",
+        "shortLabel": "UI/UX Design",
+        "description": "Tailored for Figma handoff deliverables, responsive breakpoints, design systems, and revision rounds.",
+    },
+]
+
+PROFILE_FEATURE_PATTERNS = {
+    "web-saas": [
+        (r"\bmulti[- ]tenant\b|\brole[- ]based\s+access\b|\bRBAC\b|\badmin\s+roles?\b|\bteam\s+permissions?\b", "SaaS roles & multi-tenant permissions", "Implement role-based access & tenant permissions", True),
+        (r"\b(?:REST|GraphQL)\s+API\b|\bwebhooks?\b|\bSSO\b|\bOAuth\b", "API / SSO integration", "Integrate API / SSO & webhooks", True),
+        (r"\bsubscription(?:s|\s+tiers|\s+plans)?\b|\bSaaS\s+billing\b|\brecurring\s+billing\b|\bpricing\s+tiers?\b|\bfree\s+trial\b", "Subscription billing tiers", "Implement subscription billing & plans", True),
+    ],
+    "mobile-app": [
+        (r"\biOS\s+and\s+Android\b|\bAndroid\s+and\s+iOS\b|\b(?:React\s+Native|Flutter|SwiftUI?|Kotlin)\b|\biOS\b|\bAndroid\b", "Mobile platform target", "Build for specified mobile OS platform(s)", True),
+        (r"\bpush\s+notifications?\b", "Push notifications", "Implement mobile push notifications", True),
+        (r"\boffline\s+(?:mode|sync|support|first|caching)\b|\bbackground\s+sync\b|\blocal\s+cach(?:e|ing)\b", "Offline mode / sync", "Support offline storage & sync", True),
+        (r"\bApp\s+Store\b|\bGoogle\s+Play\b|\bPlay\s+Store\b|\bTestFlight\b|\b(?:IPA|APK|AAB)\s+builds?\b", "Mobile store distribution", "Prepare App Store / Play Store release build", True),
+    ],
+    "ui-ux": [
+        (r"\bFigma\b|\bSketch\b|\bAdobe\s+XD\b", "Design tool deliverable", "Deliver organized design source files", False),
+        (r"\binteractive\s+prototypes?\b|\bclickable\s+prototypes?\b|\bwireframes?\b", "Wireframes / Prototype", "Create wireframes & interactive prototype", True),
+        (r"\bdesign\s+system\b|\bcomponent\s+library\b|\bUI\s+kit\b|\bdesign\s+tokens?\b", "Design system / UI kit", "Build reusable component library & tokens", True),
+        (r"(?:\b(?:desktop|tablet|mobile|responsive)(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s+))*(?:desktop|tablet|mobile|responsive)\s+breakpoints?\b", "Responsive breakpoints", "Design artboards for target responsive breakpoints", False),
+        (r"\b(?:\d+|one|two|three|four|five|unlimited)\s+(?:rounds?\s+of\s+)?revisions?\b", "Design revision rounds", "Complete contracted design revision rounds", False),
+    ],
+}
+
+PROFILE_DOD_PATTERNS = {
+    "web-saas": [
+        r"\b(?:CI/CD|staging\s+environment|Docker|Kubernetes|automated\s+tests?)\b",
+    ],
+    "mobile-app": [
+        r"\b(?:submitted\s+to|released\s+on|distributed\s+via|published\s+(?:on|to)|delivered\s+(?:as|via))\s+(?:the\s+)?(?:App\s+Store|Google\s+Play|Play\s+Store|TestFlight|IPA|APK|AAB)(?:\s+(?:and|or)\s+(?:App\s+Store|Google\s+Play|Play\s+Store|TestFlight|IPA|APK|AAB))?\b",
+    ],
+    "ui-ux": [
+        r"\b(?:developer\s+handoff|Figma\s+handoff|design\s+handoff|dev\s+mode|auto[- ]layout\s+components)\b",
+    ],
+}
+
+PROFILE_MISSING_CHECKS = {
+    "web-saas": [
+        {
+            "pillar": "Web / SaaS Auth & Roles",
+            "pillarId": "saas-roles",
+            "detect": r"\b(?:RBAC|role[- ]based|permissions?|roles?|SSO|OAuth|user\s+logins?|multi[- ]tenant)\b",
+            "reason": "Web / SaaS App profile expects explicit user roles, permissions, or authentication flow (e.g., SSO/OAuth, RBAC).",
+            "question": "Which user roles/permissions (admin vs. standard member) and authentication methods (email, SSO/OAuth) are required for the SaaS app?",
+        },
+        {
+            "pillar": "API / Webhooks & Billing Model",
+            "pillarId": "saas-billing-api",
+            "detect": r"\b(?:API|webhooks?|subscription|billing|pricing\s+tiers?|Stripe|PayPal|free\s+trial)\b",
+            "reason": "SaaS subscription billing tiers, third-party API integrations, or webhook events are not explicitly defined.",
+            "question": "Does the SaaS build include subscription billing/tiers or external API/webhook integrations at launch?",
+        },
+    ],
+    "mobile-app": [
+        {
+            "pillar": "Mobile Platform Targets (iOS / Android)",
+            "pillarId": "mobile-platforms",
+            "detect": r"\b(?:iOS|Android|React\s+Native|Flutter|SwiftUI?|Kotlin)\b",
+            "reason": "Mobile App profile selected, but target mobile OS platforms (iOS, Android, or cross-platform stack) are missing.",
+            "question": "Which mobile platforms must we target (iOS, Android, or both), and is there a framework preference (React Native, Flutter, or native)?",
+        },
+        {
+            "pillar": "App Store / Play Store Deployment",
+            "pillarId": "mobile-store-deploy",
+            "detect": r"\b(?:App\s+Store|Google\s+Play|Play\s+Store|TestFlight|IPA|APK|AAB)\b",
+            "reason": "No App Store, Google Play, or TestFlight release/review criteria are stated.",
+            "question": "Who owns the Apple Developer & Google Play Console accounts, and should launch include full Store submission or TestFlight/APK handoff?",
+        },
+        {
+            "pillar": "Offline & Push Notification Needs",
+            "pillarId": "mobile-offline-push",
+            "detect": r"\b(?:push\s+notifications?|offline|background\s+sync|local\s+cache)\b",
+            "reason": "Offline caching behavior and push notification requirements are not specified for mobile users.",
+            "question": "Does the mobile app require push notifications or offline mode/caching when users lose connectivity?",
+        },
+    ],
+    "ui-ux": [
+        {
+            "pillar": "Figma Deliverables & Prototype Scope",
+            "pillarId": "ux-figma",
+            "detect": r"\b(?:Figma|Sketch|Adobe\s+XD|wireframes?|prototypes?)\b",
+            "reason": "UI/UX Design profile selected, but design tool format (Figma) and prototype vs. static wireframe scope are unstated.",
+            "question": "Which deliverables are required: low-fi wireframes, clickable Figma prototypes, and/or developer-ready high-fidelity Figma files?",
+        },
+        {
+            "pillar": "Responsive Breakpoints",
+            "pillarId": "ux-breakpoints",
+            "detect": r"\b(?:breakpoints?|desktop|tablet|mobile|375px|1440px)\b",
+            "reason": "Responsive viewport breakpoints (Desktop, Tablet, Mobile) are not specified for UI artboards.",
+            "question": "Which responsive breakpoints (e.g., Desktop, Tablet, Mobile artboards) should be designed for every screen?",
+        },
+        {
+            "pillar": "Design System & Revision Rounds",
+            "pillarId": "ux-revisions",
+            "detect": r"\b(?:design\s+system|component\s+library|UI\s+kit|revisions?|revision\s+rounds?)\b",
+            "reason": "No component library expectation or stakeholder revision-round limit is defined.",
+            "question": "Do we need a reusable UI component library/design system, and how many structured revision rounds are included?",
+        },
+    ],
+}
+
+
+def normalize_domain_profile(profile: str | None) -> str:
+    raw = (profile or "general").strip().lower()
+    if raw in ("general", "general software", "default"):
+        return "general"
+    if raw in ("web-saas", "web / saas app", "web", "saas"):
+        return "web-saas"
+    if raw in ("mobile-app", "mobile app (ios/android)", "mobile", "ios", "android"):
+        return "mobile-app"
+    if raw in ("ui-ux", "ui/ux design", "ui-ux-design", "design", "ui/ux"):
+        return "ui-ux"
+    return "general"
 
 _UID_COUNTER = 0
 
@@ -189,8 +326,9 @@ def _clean_pages_scope_deliverable(quote: str) -> str:
 
 PAGE_SCOPE_PATTERNS = [
     (r"\b\d+\s+pages?\s+total(?:\s*[—–-]\s*[^.\n]+)?", "Defined page count and list", _clean_pages_scope_deliverable, True),
-    (r"\b\d+\s+(?:main\s+|core\s+)?(?:pages?|screens?|views?|routes?|tabs?)\s*:\s*[^.\n]+", "Defined pages / screens", lambda q: f"Build {q}", True),
-    (r"\b\d+[- ]page\s+(?:site|website|web\s+app|microsite)\b", "Page structure constraint", lambda q: f"Build {q} layout", True),
+    (r"\b\d+\s+(?:main\s+|core\s+)?(?:pages?|screens?|views?|routes?|tabs?|artboards?|frames?)\s*:\s*[^.\n]+", "Defined pages / screens", lambda q: f"Build {q}", True),
+    (r"\b\d+[- ](?:page|screen|view|artboard|frame)s?\s+(?:[a-z0-9&/+-]+\s+){0,4}?(?:site|website|web\s+app|saas\s+app|mobile\s+app|app|ui\s+kit|design\s+system|prototype|dashboard|portal|microsite)\b", "Page / screen structure constraint", lambda q: f"Build {q} layout", True),
+    (r"\b\d+\s+(?:main\s+|core\s+|key\s+|total\s+)?(?:pages?|screens?|views?|artboards?|Figma\s+frames?|frames?)(?:\s+total)?\b", "Defined page / screen count", lambda q: f"Build {q}", True),
     (r"\blanding\s+page\b", "Landing page", lambda q: "Build landing page", True),
     (r"\b(?:home|about(?:\s+us)?|contact|pricing|faq|services|projects\s+gallery)\s+page\b", "Named page", lambda q: f"Build {q}", True),
 ]
@@ -214,7 +352,7 @@ CONTENT_OWNER_PATTERNS = [
 ]
 
 TIMELINE_PATTERNS = [
-    r"\b(?:Kickoff|Start|Staging(?:\s+review)?|Launch|Deadline|Due(?:\s+date)?)\s+(?:is\s+|on\s+|by\s+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?(?:[^.\n]*)",
+    r"\b(?:Kickoff|Start|Staging(?:\s+review)?|Launch|Deadline|Due(?:\s+date)?)\s+(?:is\s+|on\s+|by\s+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?(?:(?:(?!\s+(?:and|with|deployed|hosted|tested|passed)\b)[^.,\n])*)",
     r"\b(?:by|on|before)\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?\b",
     r"\b(?:within|in)\s+\d+\s+(?:days?|weeks?|months?)\b",
     r"\b\d{4}-\d{2}-\d{2}\b",
@@ -286,8 +424,9 @@ def detect_client_tone(raw_input: str) -> str:
     return "email"
 
 
-def analyze_client_request(raw_input: str, use_ml: bool = True) -> dict:
+def analyze_client_request(raw_input: str, use_ml: bool = True, domain_profile: str = "general") -> dict:
     """Hybrid ML + deterministic, offline, quote-verified client brief analyzer."""
+    active_profile = normalize_domain_profile(domain_profile)
     input_text = (raw_input or "").strip()
     if not input_text:
         return {
@@ -297,9 +436,11 @@ def analyze_client_request(raw_input: str, use_ml: bool = True) -> dict:
             "deliverables": [],
             "clientQuestions": [],
             "detectedTone": "whatsapp",
+            "domainProfile": active_profile,
             "engine": "hybrid-ml" if use_ml else "deterministic",
         }
 
+    suppressed_fillers = get_suppressed_filler_quotes()
     confirmed_requirements = []
     unclear_wording = []
     confirmed_spans: list[tuple[int, int]] = []
@@ -310,6 +451,8 @@ def analyze_client_request(raw_input: str, use_ml: bool = True) -> dict:
     def add_confirmed(label: str, candidate_quote: str, pillar: str | None = None, deliverable_text=_SENTINEL):
         exact_quote = snap_quote_to_input(input_text, candidate_quote)
         if not exact_quote or not is_quote_verified(input_text, exact_quote):
+            return
+        if exact_quote.strip().lower() in suppressed_fillers:
             return
         start = input_text.lower().find(exact_quote.lower())
         end = start + len(exact_quote)
@@ -386,6 +529,16 @@ def analyze_client_request(raw_input: str, use_ml: bool = True) -> dict:
                 detected_complex_features.append(text)
             add_confirmed(f"Feature: {text}", text, "features-functionality", deliv_text)
 
+    for pattern in PROFILE_DOD_PATTERNS.get(active_profile, []):
+        for _, _, text in _find_unique_matches(input_text, pattern, confirmed_spans):
+            add_confirmed(f"Definition of Done ({active_profile})", text, "definition-of-done", f"Verify launch criteria: {text}")
+
+    for pattern, _, deliv_text, is_complex in PROFILE_FEATURE_PATTERNS.get(active_profile, []):
+        for _, _, text in _find_unique_matches(input_text, pattern, confirmed_spans):
+            if is_complex:
+                detected_complex_features.append(text)
+            add_confirmed(f"Feature ({active_profile}): {text}", text, "features-functionality", deliv_text)
+
     for pattern, label, flags in SUBJECT_PATTERNS:
         for _, _, text in _find_unique_matches(input_text, pattern, confirmed_spans, flags):
             cleaned = text.strip()
@@ -399,6 +552,8 @@ def analyze_client_request(raw_input: str, use_ml: bool = True) -> dict:
     def add_unclear(candidate_quote: str, reason: str, question: str, category: str = "Ambiguity"):
         exact_quote = snap_quote_to_input(input_text, candidate_quote)
         if not exact_quote or not is_quote_verified(input_text, exact_quote):
+            return
+        if exact_quote.strip().lower() in suppressed_fillers:
             return
         start = input_text.lower().find(exact_quote.lower())
         end = start + len(exact_quote)
@@ -488,9 +643,33 @@ def analyze_client_request(raw_input: str, use_ml: bool = True) -> dict:
         if pillar["id"] not in answered_pillars
     ]
 
+    for check in PROFILE_MISSING_CHECKS.get(active_profile, []):
+        if not re.search(check["detect"], input_text, re.IGNORECASE):
+            missing_decisions.append(
+                {
+                    "id": next_id("miss"),
+                    "pillar": check["pillar"],
+                    "pillarId": check["pillarId"],
+                    "reason": check["reason"],
+                    "question": check["question"],
+                }
+            )
+
+    domain_critical_scope_ids = {
+        "pages-scope",
+        "features-functionality",
+        "definition-of-done",
+        "saas-roles",
+        "saas-billing-api",
+        "mobile-platforms",
+        "mobile-store-deploy",
+        "ux-figma",
+        "ux-breakpoints",
+        "ux-revisions",
+    }
     has_gaps = bool(unclear_wording or missing_decisions)
     needs_tbd = has_gaps and (
-        any(m["pillarId"] in {"pages-scope", "features-functionality", "definition-of-done"} for m in missing_decisions)
+        any(m["pillarId"] in domain_critical_scope_ids for m in missing_decisions)
         or any(u.get("category") in {"Contradiction", "Scope"} for u in unclear_wording)
     )
 
@@ -547,6 +726,7 @@ def analyze_client_request(raw_input: str, use_ml: bool = True) -> dict:
         "deliverables": deliverables,
         "clientQuestions": client_questions,
         "detectedTone": detect_client_tone(input_text),
+        "domainProfile": active_profile,
         "engine": "hybrid-ml" if use_ml else "deterministic",
     }
 
@@ -554,11 +734,12 @@ def analyze_client_request(raw_input: str, use_ml: bool = True) -> dict:
 _SENTINEL = object()
 
 
-def analyze_with_gemini(raw_input: str, api_key: str) -> dict:
+def analyze_with_gemini(raw_input: str, api_key: str, domain_profile: str = "general") -> dict:
     """Optional Gemini 2.5 Flash analyzer with strict code-verified quote enforcement."""
+    active_profile = normalize_domain_profile(domain_profile)
     input_text = (raw_input or "").strip()
     if not input_text:
-        return analyze_client_request("")
+        return analyze_client_request("", domain_profile=active_profile)
 
     system_prompt = """You are BriefReady, a strict anti-assumption project brief auditor.
 Analyze the client's raw request and return JSON ONLY matching this exact schema:
@@ -727,5 +908,459 @@ STRICT RULES:
         "deliverables": deliverables,
         "clientQuestions": client_questions,
         "detectedTone": detect_client_tone(input_text),
+        "domainProfile": active_profile,
         "engine": "gemini-2.5-flash",
+    }
+
+
+_PILLAR_BY_ID = {p["id"]: p for p in SIX_PILLARS}
+_PILLAR_BY_NAME = {p["name"].lower(): p["id"] for p in SIX_PILLARS}
+_HOSTING_PLATFORMS = (
+    "vercel",
+    "netlify",
+    "aws",
+    "azure",
+    "gcp",
+    "google cloud",
+    "heroku",
+    "render",
+    "railway",
+    "digitalocean",
+    "webflow",
+    "wordpress",
+    "shopify",
+    "squarespace",
+    "wix",
+)
+_NEGATION_RE = re.compile(
+    r"\b(?:remove|removed|removing|drop|dropped|dropping|cancel|canceled|cancelled|"
+    r"skip|skipping|cut|exclude|eliminate|scratch|scrap|instead\s+of|replace\s+with|"
+    r"no\s+longer\s+need|don'?t\s+need|do\s+not\s+need|don'?t\s+want|do\s+not\s+want|"
+    r"won'?t\s+need|will\s+not\s+need|without)\b",
+    re.IGNORECASE,
+)
+_MONTH_DATE_RE = re.compile(
+    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}(?:,\s*\d{4})?\b",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b")
+_DURATION_RE = re.compile(r"\b(\d+)\s+(days?|weeks?|months?)\b", re.IGNORECASE)
+_NAMED_PAGE_RE = re.compile(
+    r"\b(landing|home|about(?:\s+us)?|contact|pricing|faq|services|projects\s+gallery|portfolio|blog|portal|dashboard)\s+page\b",
+    re.IGNORECASE,
+)
+_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "will", "have", "your",
+    "our", "are", "was", "were", "can", "could", "would", "should", "need", "want",
+    "also", "just", "very", "into", "onto", "about", "client", "project", "feature",
+    "build", "page", "pages", "section", "site", "website", "defined", "named",
+    "main", "core", "total", "fixed", "budget", "timeline", "deadline", "launch",
+    "include", "including", "please", "actually", "instead", "change", "changed",
+}
+
+
+def _snap_verified(source_text: str, *candidates: str | None) -> str | None:
+    if not source_text:
+        return None
+    for cand in candidates:
+        if not cand or not isinstance(cand, str):
+            continue
+        snapped = snap_quote_to_input(source_text, cand)
+        if snapped and is_quote_verified(source_text, snapped):
+            return snapped
+    return None
+
+
+def _infer_pillar_id(item: dict) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    raw_pillar = (item.get("pillar") or "").strip()
+    if raw_pillar in _PILLAR_BY_ID:
+        return raw_pillar
+    if raw_pillar.lower() in _PILLAR_BY_NAME:
+        return _PILLAR_BY_NAME[raw_pillar.lower()]
+
+    combined = f"{item.get('label') or ''} {item.get('exactQuote') or ''} {item.get('deliverableText') or ''}".lower()
+    if re.search(r"[$€£]\s?\d|\bbudget\b|\bpricing\b", combined):
+        return "budget-pricing"
+    if _MONTH_DATE_RE.search(combined) or _ISO_DATE_RE.search(combined) or _DURATION_RE.search(combined) or re.search(r"\b(?:timeline|deadline|launch|kickoff|staging)\b", combined):
+        return "timeline-deadline"
+    if re.search(r"\b\d+[- ]pages?\b|\bsingle[- ]page\b|\bone[- ]page\b|pages\s*/\s*scope", combined) or _NAMED_PAGE_RE.search(combined):
+        return "pages-scope"
+    if re.search(r"content\s*&\s*assets|copy|photos|images|logo|brand\s+colors|assets|svg", combined):
+        return "content-assets"
+    if re.search(r"definition\s+of\s+done|acceptance\s+criteria|deployed\s+to|tested\s+on", combined):
+        return "definition-of-done"
+    if re.search(r"\bfeature\b|\bbooking\b|\bpayment\b|\bstripe\b|\bpaypal\b|\blogin\b|\bauth\b|\bgallery\b|\bform\b|\bcart\b|\bcheckout\b|\bdashboard\b|\bcms\b|\bblog\b|\bsearch\b|\bnewsletter\b|\bmenu\b|\bhours\b", combined):
+        return "features-functionality"
+    return None
+
+
+def _pillar_name(pillar_id: str | None) -> str:
+    if pillar_id and pillar_id in _PILLAR_BY_ID:
+        return _PILLAR_BY_ID[pillar_id]["name"]
+    return "Scope"
+
+
+def _extract_money_values(text: str) -> list[float]:
+    values: list[float] = []
+    for m in re.finditer(r"[$€£]\s?(\d[\d,]*(?:\.\d{1,2})?)(\s*[kK])?", text or ""):
+        num = float(m.group(1).replace(",", ""))
+        if m.group(2):
+            num *= 1000.0
+        values.append(round(num, 2))
+    return sorted(set(values))
+
+
+def _extract_page_count(text: str) -> int | None:
+    lower = (text or "").lower()
+    if re.search(r"\b(?:1[- ]page|one[- ]page|single[- ]page)\b", lower):
+        return 1
+    m = re.search(r"\b(\d+)\s*(?:[- ]?pages?\b|(?:main\s+|core\s+)?(?:pages|screens|views|routes|tabs)\s*:)", lower)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _extract_timeline_signature(text: str) -> tuple[str, list[str]]:
+    lower = (text or "").lower()
+    milestone = "general"
+    for key in ("kickoff", "start", "staging", "launch", "deadline", "due"):
+        if re.search(rf"\b{key}\b", lower):
+            milestone = key
+            break
+    tokens: list[str] = []
+    for m in _MONTH_DATE_RE.finditer(lower):
+        norm = re.sub(r"\s+", " ", m.group(0).replace(",", "")).strip()
+        tokens.append(norm)
+    for m in _ISO_DATE_RE.finditer(lower):
+        tokens.append(m.group(0))
+    for m in _DURATION_RE.finditer(lower):
+        num = m.group(1)
+        unit = m.group(2).rstrip("s")
+        tokens.append(f"{num} {unit}")
+    return milestone, sorted(set(tokens))
+
+
+def _extract_keywords(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return {w for w in words if len(w) >= 3 and w not in _STOPWORDS and not w.isdigit()}
+
+
+def _canonical_topic_key(item: dict) -> str:
+    combined = f"{item.get('label') or ''} {item.get('exactQuote') or ''}".lower()
+    for idx, (pat, name, _, _) in enumerate(FEATURE_PATTERNS):
+        if re.search(pat, combined, re.IGNORECASE):
+            return f"feat:{idx}:{name.lower()}"
+    m_page = _NAMED_PAGE_RE.search(combined)
+    if m_page:
+        return f"page:{m_page.group(1).lower()}"
+    kws = sorted(_extract_keywords(combined))
+    return "kw:" + "-".join(kws[:4]) if kws else combined.strip()[:40]
+
+
+def _split_clauses_with_spans(text: str) -> list[tuple[int, int, str]]:
+    clauses: list[tuple[int, int, str]] = []
+    for m in re.finditer(r"[^\n.!?;]+[.!?;]?", text or ""):
+        chunk = m.group(0)
+        trimmed = chunk.strip()
+        if not trimmed:
+            continue
+        lead_ws = len(chunk) - len(chunk.lstrip())
+        trail_ws = len(chunk) - len(chunk.rstrip())
+        clauses.append((m.start() + lead_ws, m.end() - trail_ws, trimmed))
+    return clauses
+
+
+def _is_quote_negated_in_text(full_text: str, quote: str) -> bool:
+    if not full_text or not quote:
+        return False
+    q_lower = quote.strip().lower()
+    for _, _, clause in _split_clauses_with_spans(full_text):
+        c_lower = clause.lower()
+        idx = c_lower.find(q_lower)
+        if idx != -1:
+            prefix = clause[:idx]
+            if _NEGATION_RE.search(prefix) or _NEGATION_RE.search(clause):
+                # Ensure negation appears before or immediately around the referenced phrase
+                neg_match = _NEGATION_RE.search(clause)
+                if neg_match and neg_match.start() < idx + len(q_lower):
+                    return True
+    return False
+
+
+def analyze_thread_followup(
+    existing_brief: dict | None,
+    previous_text: str,
+    followup_text: str,
+    use_ml: bool = True,
+    domain_profile: str = "general",
+) -> dict:
+    """Compare a follow-up client message against an existing brief using quote-verified diffing."""
+    prev_src = str(previous_text or "")
+    fup_src = str(followup_text or "").strip()
+    base_brief = existing_brief if isinstance(existing_brief, dict) else {}
+
+    followup_brief = analyze_client_request(fup_src, use_ml=use_ml, domain_profile=domain_profile)
+    if not fup_src:
+        return {
+            "diffedBrief": base_brief,
+            "followupBrief": followup_brief,
+            "contradictions": [],
+            "scope_creep": [],
+        }
+
+    existing_confirmed = list(base_brief.get("confirmedRequirements") or [])
+    if not existing_confirmed and prev_src.strip():
+        existing_confirmed = analyze_client_request(prev_src, use_ml=use_ml, domain_profile=domain_profile)["confirmedRequirements"]
+
+    # Pre-index existing confirmed facts with verified previous quotes
+    indexed_prev: list[dict] = []
+    for item in existing_confirmed:
+        if not isinstance(item, dict):
+            continue
+        label_str = str(item.get("label") or "")
+        stripped_label = re.sub(r"^(?:Feature|Project & client|Client / Business context|Pages / Scope|Timeline / Deadline|Budget / Pricing|Definition of Done|Content & Assets Owner):\s*", "", label_str, flags=re.IGNORECASE).strip()
+        snapped_prev = _snap_verified(prev_src, item.get("exactQuote"), stripped_label, label_str)
+        indexed_prev.append(
+            {
+                "item": item,
+                "pillarId": _infer_pillar_id(item),
+                "label": label_str or (snapped_prev or ""),
+                "prev_quote": snapped_prev,
+                "topic_key": _canonical_topic_key(item),
+                "keywords": _extract_keywords(f"{label_str} {snapped_prev or ''}"),
+            }
+        )
+
+    contradictions: list[dict] = []
+    scope_creep: list[dict] = []
+    seen_contradiction_keys: set[tuple[str, str, str]] = set()
+    used_new_quotes_in_contradictions: set[str] = set()
+
+    def add_contradiction(
+        pillar_id: str | None,
+        prev_entry: dict,
+        new_claim: str,
+        new_quote_cand: str,
+        severity: str = "medium",
+        deliverable_text: str | None = None,
+    ) -> bool:
+        prev_quote = _snap_verified(prev_src, prev_entry.get("prev_quote"), prev_entry.get("label"))
+        new_quote = _snap_verified(fup_src, new_quote_cand)
+        if not prev_quote or not new_quote:
+            return False
+        dedup_key = (_pillar_name(pillar_id), prev_quote.lower(), new_quote.lower())
+        if dedup_key in seen_contradiction_keys:
+            return False
+        seen_contradiction_keys.add(dedup_key)
+        used_new_quotes_in_contradictions.add(new_quote.lower())
+        contradictions.append(
+            {
+                "id": next_id("diffc"),
+                "pillar": _pillar_name(pillar_id),
+                "pillarId": pillar_id or "scope",
+                "previous_fact": prev_entry["label"],
+                "previous_quote": prev_quote,
+                "new_claim": new_claim,
+                "new_quote": new_quote,
+                "severity": severity,
+                "targetConfirmedId": prev_entry["item"].get("id"),
+                "deliverableText": deliverable_text,
+            }
+        )
+        return True
+
+    # 1. Explicit removal / cancellation / replacement contradictions from follow-up clauses
+    for _, _, clause in _split_clauses_with_spans(fup_src):
+        if not _NEGATION_RE.search(clause):
+            continue
+        clause_kws = _extract_keywords(clause)
+        for prev_entry in indexed_prev:
+            if not prev_entry["prev_quote"]:
+                continue
+            prev_q_lower = prev_entry["prev_quote"].lower()
+            overlap = clause_kws & prev_entry["keywords"]
+            phrase_hit = len(prev_q_lower) >= 4 and prev_q_lower in clause.lower()
+            if phrase_hit or len(overlap) >= 2 or (
+                prev_entry["pillarId"] in {"features-functionality", "pages-scope"} and len(overlap) >= 1 and any(len(w) >= 5 for w in overlap)
+            ):
+                add_contradiction(
+                    prev_entry["pillarId"],
+                    prev_entry,
+                    f"Follow-up removes or replaces: {prev_entry['label']}",
+                    clause,
+                    severity="high",
+                    deliverable_text=None,
+                )
+
+    # 2. Pillar-by-pillar value conflicts for confirmed follow-up findings
+    fup_confirmed = followup_brief.get("confirmedRequirements") or []
+    for f_item in fup_confirmed:
+        f_quote = _snap_verified(fup_src, f_item.get("exactQuote"))
+        if not f_quote:
+            continue
+        f_pillar = _infer_pillar_id(f_item)
+
+        if f_pillar == "budget-pricing":
+            new_vals = _extract_money_values(f_quote)
+            for prev_entry in indexed_prev:
+                if prev_entry["pillarId"] != "budget-pricing" or not prev_entry["prev_quote"]:
+                    continue
+                prev_vals = _extract_money_values(prev_entry["prev_quote"])
+                if prev_vals and new_vals and prev_vals != new_vals:
+                    add_contradiction(
+                        "budget-pricing",
+                        prev_entry,
+                        f"Budget updated to {f_quote}",
+                        f_quote,
+                        severity="high",
+                    )
+
+        elif f_pillar == "timeline-deadline":
+            new_mile, new_tokens = _extract_timeline_signature(f_quote)
+            for prev_entry in indexed_prev:
+                if prev_entry["pillarId"] != "timeline-deadline" or not prev_entry["prev_quote"]:
+                    continue
+                prev_mile, prev_tokens = _extract_timeline_signature(prev_entry["prev_quote"])
+                compatible_mile = new_mile == prev_mile or new_mile == "general" or prev_mile == "general"
+                if compatible_mile and prev_tokens and new_tokens and prev_tokens != new_tokens:
+                    add_contradiction(
+                        "timeline-deadline",
+                        prev_entry,
+                        f"Timeline shifted to {f_quote}",
+                        f_quote,
+                        severity="high",
+                    )
+
+        elif f_pillar == "pages-scope":
+            new_count = _extract_page_count(f_quote)
+            if new_count is not None:
+                for prev_entry in indexed_prev:
+                    if prev_entry["pillarId"] != "pages-scope" or not prev_entry["prev_quote"]:
+                        continue
+                    prev_count = _extract_page_count(prev_entry["prev_quote"])
+                    if prev_count is not None and prev_count != new_count:
+                        add_contradiction(
+                            "pages-scope",
+                            prev_entry,
+                            f"Page scope changed from {prev_count} to {new_count} pages ({f_quote})",
+                            f_quote,
+                            severity="high",
+                            deliverable_text=f_item.get("deliverableText"),
+                        )
+
+        elif f_pillar == "definition-of-done":
+            new_hosts = {h for h in _HOSTING_PLATFORMS if re.search(rf"\b{re.escape(h)}\b", f_quote, re.IGNORECASE)}
+            if new_hosts:
+                for prev_entry in indexed_prev:
+                    if prev_entry["pillarId"] != "definition-of-done" or not prev_entry["prev_quote"]:
+                        continue
+                    prev_hosts = {h for h in _HOSTING_PLATFORMS if re.search(rf"\b{re.escape(h)}\b", prev_entry["prev_quote"], re.IGNORECASE)}
+                    if prev_hosts and new_hosts != prev_hosts:
+                        add_contradiction(
+                            "definition-of-done",
+                            prev_entry,
+                            f"Deployment/hosting target changed to {', '.join(sorted(new_hosts))}",
+                            f_quote,
+                            severity="medium",
+                            deliverable_text=f_item.get("deliverableText"),
+                        )
+
+    # 3. Hosting/platform contradictions when follow-up sentence wasn't caught by DoD patterns
+    for _, _, clause in _split_clauses_with_spans(fup_src):
+        clause_hosts = {h for h in _HOSTING_PLATFORMS if re.search(rf"\b{re.escape(h)}\b", clause, re.IGNORECASE)}
+        if not clause_hosts:
+            continue
+        deploy_span = re.search(r"\bdeployed\s+to\s+[^.,;\n]+", clause, re.IGNORECASE)
+        host_quote_cand = deploy_span.group(0) if deploy_span else next(iter(sorted(clause_hosts)))
+        for prev_entry in indexed_prev:
+            if not prev_entry["prev_quote"]:
+                continue
+            prev_hosts = {h for h in _HOSTING_PLATFORMS if re.search(rf"\b{re.escape(h)}\b", prev_entry["prev_quote"], re.IGNORECASE)}
+            if prev_hosts and clause_hosts != prev_hosts:
+                already_dod = any(
+                    c["pillarId"] == "definition-of-done" and c["previous_quote"].lower() == prev_entry["prev_quote"].lower()
+                    for c in contradictions
+                )
+                if not already_dod:
+                    add_contradiction(
+                        "definition-of-done",
+                        prev_entry,
+                        f"Platform/hosting changed to {', '.join(sorted(clause_hosts)).title()}",
+                        host_quote_cand,
+                        severity="medium",
+                    )
+
+    # 4. Content & Assets ownership flips
+    for _, _, clause in _split_clauses_with_spans(fup_src):
+        if re.search(r"\b(?:you|your\s+team|agency|freelancer)\s+(?:will\s+)?(?:write|create|supply|provide|draft|source)\s+[^.\n]*(?:copy|text|content|photos|images|assets)", clause, re.IGNORECASE):
+            for prev_entry in indexed_prev:
+                if prev_entry["pillarId"] == "content-assets" and prev_entry["prev_quote"]:
+                    add_contradiction(
+                        "content-assets",
+                        prev_entry,
+                        f"Content responsibility shifted: {clause}",
+                        clause,
+                        severity="medium",
+                    )
+
+    # 5. Scope Creep detection: net-new features, pages, deliverables, or acceptance criteria absent in existing_brief
+    existing_topic_keys = {entry["topic_key"] for entry in indexed_prev}
+    existing_keywords_union = set().union(*(entry["keywords"] for entry in indexed_prev)) if indexed_prev else set()
+    existing_deliverable_texts = " ".join(str(d.get("text") or "") for d in (base_brief.get("deliverables") or [])).lower()
+
+    seen_creep_keys: set[str] = set()
+    for f_item in fup_confirmed:
+        f_quote = _snap_verified(fup_src, f_item.get("exactQuote"))
+        if not f_quote:
+            continue
+        if _is_quote_negated_in_text(fup_src, f_quote):
+            continue
+
+        f_pillar = _infer_pillar_id(f_item)
+        if f_quote.lower() in used_new_quotes_in_contradictions:
+            continue
+        if any(
+            c.get("pillarId") == f_pillar
+            and (f_quote.lower() in c["new_quote"].lower() or c["new_quote"].lower() in f_quote.lower())
+            for c in contradictions
+        ):
+            continue
+
+        if f_pillar not in {"features-functionality", "pages-scope", "definition-of-done", "content-assets"} and not f_item.get("deliverableText"):
+            continue
+
+        topic_key = _canonical_topic_key(f_item)
+        if topic_key in existing_topic_keys or topic_key in seen_creep_keys:
+            continue
+
+        f_kws = _extract_keywords(f"{f_item.get('label') or ''} {f_quote}")
+        # Skip if quote itself already exists verbatim in previous_text or existing deliverables cover all keywords
+        if is_quote_verified(prev_src, f_quote):
+            continue
+        if f_pillar == "pages-scope" and _extract_page_count(f_quote) is not None:
+            # Pure page-count conflicts are already handled under contradictions
+            if any(entry["pillarId"] == "pages-scope" and _extract_page_count(entry["prev_quote"] or "") is not None for entry in indexed_prev):
+                continue
+        if f_kws and f_kws <= existing_keywords_union and existing_deliverable_texts and all(k in existing_deliverable_texts for k in f_kws):
+            continue
+
+        seen_creep_keys.add(topic_key)
+        scope_creep.append(
+            {
+                "id": next_id("creep"),
+                "pillar": _pillar_name(f_pillar),
+                "pillarId": f_pillar or "features-functionality",
+                "item": str(f_item.get("deliverableText") or f_item.get("label") or f_quote),
+                "new_quote": f_quote,
+                "deliverableText": f_item.get("deliverableText") or str(f_item.get("label") or f_quote),
+            }
+        )
+
+    return {
+        "diffedBrief": base_brief,
+        "followupBrief": followup_brief,
+        "contradictions": contradictions,
+        "scope_creep": scope_creep,
     }

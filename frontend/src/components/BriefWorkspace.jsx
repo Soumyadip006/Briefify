@@ -1,18 +1,28 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   ArrowUpRight,
+  Ban,
   Check,
   CheckCircle2,
   ChevronsUp,
   Copy,
+  Cpu,
+  FileDown,
+  Flag,
+  FolderKanban,
+  GitCompare,
+  History,
   LocateFixed,
   Pencil,
   Plus,
+  Printer,
+  Search,
   ShieldCheck,
   Trash2,
   X,
-  AlertCircle,
 } from 'lucide-react';
 import RadialWheelNav from './RadialWheelNav';
 import { SIX_PILLARS, isQuoteVerified } from '../utils/briefHelpers';
@@ -68,8 +78,9 @@ function InlineAdd({ placeholder, onAdd }) {
   );
 }
 
-function ResolveBox({ label, placeholder, onResolve, onCancel }) {
+function ResolveBox({ label, placeholder, allowPillarSelect = false, onResolve, onCancel }) {
   const [answer, setAnswer] = useState('');
+  const [targetPillar, setTargetPillar] = useState('features-functionality');
   return (
     <form
       className="resolve-panel"
@@ -79,13 +90,28 @@ function ResolveBox({ label, placeholder, onResolve, onCancel }) {
         const trimmed = answer.trim();
         if (!trimmed) return;
         soundFx.playResolveSuccess();
-        onResolve(trimmed);
+        onResolve(trimmed, targetPillar);
       }}
     >
       <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#5eead4' }}>
         {label}
       </label>
       <div className="inline-form">
+        {allowPillarSelect && (
+          <select
+            className="inline-input"
+            style={{ flex: '0 0 auto', minWidth: 145 }}
+            aria-label="Target Scope Pillar"
+            value={targetPillar}
+            onChange={(e) => setTargetPillar(e.target.value)}
+          >
+            {SIX_PILLARS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        )}
         <input
           type="text"
           autoFocus
@@ -231,10 +257,28 @@ function AnimatedScoreTab({
 }
 
 export default function BriefWorkspace({
+  projectTitle = '',
+  resolvedHistory = [],
+  contradictions = [],
+  scopeCreep = [],
+  brainInfo = null,
+  projects = [],
+  filteredProjects = null,
+  savedSearchQuery = '',
+  onSavedSearchChange,
+  currentProjectId = null,
+  titleDraft = '',
+  saveStatus = 'idle',
+  drawerOpen = false,
+  onToggleDrawer,
+  onTitleDraftChange,
+  onRenameProject,
+  onSelectProject,
+  onNewBrief,
+  onDeleteProject,
+  formatShortTimestamp,
   clarity,
   analyzedText,
-  wheelPowerOn,
-  onTogglePower,
   activeSlot,
   onChangeSlot,
   confirmedRequirements,
@@ -244,6 +288,8 @@ export default function BriefWorkspace({
   clientQuestions,
   onTraceQuote,
   onCopyBrief,
+  onDownloadSignOffMd,
+  onPrintSignOffPdf,
   onCopyQuestions,
   onAddConfirmed,
   onEditConfirmed,
@@ -263,13 +309,23 @@ export default function BriefWorkspace({
   onAddQuestion,
   onEditQuestion,
   onDeleteQuestion,
+  onAcceptContradiction,
+  onFlagContradiction,
+  onDismissContradiction,
+  onAcceptScopeCreep,
+  onFlagScopeCreep,
+  onDismissScopeCreep,
+  onReclassifyQuote,
+  onMarkFiller,
 }) {
   const [editing, setEditing] = useState(null);
   const [resolving, setResolving] = useState(null);
   const [showAddMissing, setShowAddMissing] = useState(false);
   const [missingPillar, setMissingPillar] = useState(SIX_PILLARS[0].name);
   const [missingReason, setMissingReason] = useState('');
-  const [morphingOn, setMorphingOn] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [starImpactDone, setStarImpactDone] = useState(false);
+  const [savedMorph, setSavedMorph] = useState(drawerOpen ? 'panel' : 'pill'); // 'pill' | 'shrinking-pill' | 'panel' | 'shrinking-panel' | 'pill-return'
   const [shrinkingToWheel, setShrinkingToWheel] = useState(false);
   const [pullProgress, setPullProgress] = useState(0);
   const [tabScrollPct, setTabScrollPct] = useState(0);
@@ -277,6 +333,8 @@ export default function BriefWorkspace({
 
   const rightScrollRef = useRef(null);
   const scrollPulseTimerRef = useRef(null);
+  const savedMorphTimerRef = useRef(null);
+  const savedReturnTimerRef = useRef(null);
   const gestureDockRef = useRef(null);
   const touchStartYRef = useRef(null);
   const dockPointerStartYRef = useRef(null);
@@ -284,8 +342,62 @@ export default function BriefWorkspace({
   const wheelDecayRef = useRef(null);
 
   const doneCount = deliverables.filter((d) => d.done).length;
+  const displayedProjects = Array.isArray(filteredProjects) ? filteredProjects : projects;
   const isAll = activeSlot === 'all';
-  const showTab = (id) => wheelPowerOn && activeSlot && (isAll || activeSlot === id);
+  const showTab = (id) => starImpactDone && activeSlot && (isAll || activeSlot === id);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(savedMorphTimerRef.current);
+      clearTimeout(savedReturnTimerRef.current);
+    };
+  }, []);
+
+  const openSavedPanel = () => {
+    if (savedMorph === 'shrinking-pill' || savedMorph === 'panel') return;
+    clearTimeout(savedMorphTimerRef.current);
+    clearTimeout(savedReturnTimerRef.current);
+    soundFx.playSelectChime();
+    setSavedMorph('shrinking-pill');
+    savedMorphTimerRef.current = setTimeout(() => {
+      onToggleDrawer?.(true);
+      setSavedMorph('panel');
+    }, 150);
+  };
+
+  const closeSavedPanel = (afterClose = null) => {
+    if (savedMorph !== 'panel') {
+      afterClose?.();
+      return;
+    }
+    clearTimeout(savedMorphTimerRef.current);
+    clearTimeout(savedReturnTimerRef.current);
+    soundFx.playWheelReturn();
+    setSavedMorph('shrinking-panel');
+    savedMorphTimerRef.current = setTimeout(() => {
+      onToggleDrawer?.(false);
+      afterClose?.();
+      setSavedMorph('pill-return');
+      savedReturnTimerRef.current = setTimeout(() => {
+        setSavedMorph('pill');
+      }, 250);
+    }, 175);
+  };
+
+  useEffect(() => {
+    if (starImpactDone) return undefined;
+    soundFx.playStarImpact();
+    const timer = setTimeout(() => {
+      setStarImpactDone(true);
+    }, 780);
+    return () => clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (activeSlot !== null && !starImpactDone) {
+      setStarImpactDone(true);
+    }
+  }, [activeSlot, starImpactDone]);
 
   const handleTabScroll = (e) => {
     const el = e.currentTarget;
@@ -303,7 +415,7 @@ export default function BriefWorkspace({
     setIsTabScrolling(false);
     if (rightScrollRef.current) rightScrollRef.current.scrollTop = 0;
     return () => clearTimeout(scrollPulseTimerRef.current);
-  }, [activeSlot, wheelPowerOn]);
+  }, [activeSlot, starImpactDone]);
 
   const triggerReturnToWheel = () => {
     if (shrinkingToWheel || activeSlot === null) return;
@@ -319,7 +431,7 @@ export default function BriefWorkspace({
 
   useEffect(() => {
     const el = gestureDockRef.current;
-    if (!el || !wheelPowerOn || activeSlot === null) return undefined;
+    if (!el || !starImpactDone || activeSlot === null) return undefined;
 
     const handleWheelGesture = (e) => {
       if (shrinkingToWheel) return;
@@ -345,26 +457,7 @@ export default function BriefWorkspace({
       el.removeEventListener('wheel', handleWheelGesture);
       clearTimeout(wheelDecayRef.current);
     };
-  }, [wheelPowerOn, activeSlot, shrinkingToWheel]);
-
-  const handleTurnOn = () => {
-    if (morphingOn || wheelPowerOn) return;
-    soundFx.playPowerOn();
-    setMorphingOn(true);
-    setTimeout(() => {
-      setMorphingOn(false);
-      onTogglePower(true);
-    }, 360);
-  };
-
-  const handleTurnOff = () => {
-    if (!wheelPowerOn || morphingOn) return;
-    soundFx.playPowerOff();
-    setMorphingOn(false);
-    setShrinkingToWheel(false);
-    setPullProgress(0);
-    onTogglePower(false);
-  };
+  }, [starImpactDone, activeSlot, shrinkingToWheel]);
 
   const saveEdit = () => {
     if (!editing) return;
@@ -378,8 +471,15 @@ export default function BriefWorkspace({
     setEditing(null);
   };
 
+  const totalDiffAlerts = contradictions.length + scopeCreep.length;
   const tabs = [
-    { id: 'confirmed', idx: '01', shortName: 'Confirmed', wheelSub: `${confirmedRequirements.length} · ${clarity.score}%`, accent: '#2dd4bf' },
+    {
+      id: 'confirmed',
+      idx: '01',
+      shortName: 'Confirmed',
+      wheelSub: totalDiffAlerts > 0 ? `${confirmedRequirements.length} · ${totalDiffAlerts} diff` : `${confirmedRequirements.length} · ${clarity.score}%`,
+      accent: '#2dd4bf',
+    },
     { id: 'unclear', idx: '02', shortName: 'Unclear', wheelSub: `${unclearWording.length} flags`, accent: '#fbbf24' },
     { id: 'missing', idx: '03', shortName: 'Missing', wheelSub: `${missingDecisions.length} gaps`, accent: '#fb7185' },
     { id: 'deliverables', idx: '04', shortName: 'Tasks', wheelSub: `${doneCount}/${deliverables.length}`, accent: '#60a5fa' },
@@ -399,104 +499,207 @@ export default function BriefWorkspace({
   return (
     <section
       className={`right-workspace-col ${
-        wheelPowerOn && activeSlot !== null ? 'tab-open-mode' : 'centered-mode'
-      }`}
+        starImpactDone && activeSlot !== null ? 'tab-open-mode' : 'centered-mode'
+      } ${savedMorph === 'panel' ? 'saved-panel-open' : ''}`}
     >
       {/* Background cosmic scroll aura replacing traditional scrollbar */}
-      {wheelPowerOn && activeSlot !== null && (
+      {starImpactDone && activeSlot !== null && (
         <div
           className={`right-scroll-aura ${isTabScrolling ? 'scrolling' : ''}`}
           style={{ '--scroll-pct': tabScrollPct }}
           aria-hidden="true"
         />
       )}
-      {/* STATE 1: OFF or BLUR-TO-TOP MORPHING */}
-      {!wheelPowerOn && (
-        <div key="board-off" className={`switchboard-stage ${morphingOn ? 'morphing-up' : ''}`}>
-          <div className="wall-plate">
-            <div className="plate-screw top" />
-            <div
-              role="group"
-              aria-label="Power switch"
-              className={`rocker-switch ${morphingOn ? 'on' : 'off'}`}
-            >
-              <div className="rocker-paddle">
-                <button
-                  type="button"
-                  aria-label="Switch ON"
-                  aria-pressed={morphingOn}
-                  className="rocker-zone rocker-zone-on"
-                  onClick={handleTurnOn}
-                >
-                  <span className="rocker-mark-top">I</span>
-                </button>
-                <span className="rocker-led" />
-                <button
-                  type="button"
-                  aria-label="Switch OFF"
-                  aria-pressed={!morphingOn}
-                  className="rocker-zone rocker-zone-off"
-                  onClick={handleTurnOff}
-                >
-                  <span className="rocker-mark-bottom">O</span>
-                </button>
-              </div>
-            </div>
-            <div className="plate-screw bottom" />
+
+      {/* STATE 1: 3D Z-Axis Shooting Star Light-Burst Impact before Wheel Opens */}
+      {!starImpactDone && activeSlot === null && (
+        <div key="star-impact" className="z-star-impact-stage" aria-hidden="true">
+          <div className="z-star-warp-trail" />
+          <div className="z-impact-shockwave" />
+          <div className="z-impact-rays" />
+          <div className="z-star-runner">
+            <svg viewBox="0 0 120 120" width="120" height="120">
+              <defs>
+                <radialGradient id="impactStarCore" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="#ffffff" />
+                  <stop offset="40%" stopColor="#5eead4" />
+                  <stop offset="78%" stopColor="#ff6eb4" stopOpacity="0.85" />
+                  <stop offset="100%" stopColor="#818cf8" stopOpacity="0" />
+                </radialGradient>
+              </defs>
+              <circle cx="60" cy="60" r="46" fill="url(#impactStarCore)" opacity="0.55" />
+              <path
+                d="M60 4 C63.5 46 74 56.5 116 60 C74 63.5 63.5 74 60 116 C56.5 74 46 63.5 4 60 C46 56.5 56.5 46 60 4 Z"
+                fill="url(#impactStarCore)"
+              />
+            </svg>
           </div>
         </div>
       )}
 
-      {/* STATE 2+: ON -> Mini Home Electric Board Switch at Top Center (no box behind it) */}
-      {wheelPowerOn && (
-        <div className="top-switch-dock">
-          <div className="wall-plate mini">
-            <div className="plate-screw top" />
-            <div
-              role="group"
-              aria-label="Power switch"
-              className="rocker-switch mini on"
-            >
-              <div className="rocker-paddle">
-                <button
-                  type="button"
-                  aria-label="Switch ON"
-                  aria-pressed={true}
-                  className="rocker-zone rocker-zone-on"
-                  onClick={handleTurnOn}
-                >
-                  <span className="rocker-mark-top">I</span>
-                </button>
-                <span className="rocker-led" />
-                <button
-                  type="button"
-                  aria-label="Switch OFF"
-                  aria-pressed={false}
-                  className="rocker-zone rocker-zone-off"
-                  onClick={handleTurnOff}
-                >
-                  <span className="rocker-mark-bottom">O</span>
-                </button>
+      {/* STATE 2+: Relocated & Enlarged Saved Briefs Morphing Dock at Top Center of Right Panel */}
+      {starImpactDone && (
+        <div className="top-switch-dock saved-briefs-dock">
+          <div className="right-projects-anchor in-flow">
+            {(savedMorph === 'pill' || savedMorph === 'shrinking-pill' || savedMorph === 'pill-return') && (
+              <button
+                type="button"
+                className={`saved-briefs-trigger enlarged ${
+                  savedMorph === 'shrinking-pill'
+                    ? 'morph-out'
+                    : savedMorph === 'pill-return'
+                    ? 'morph-in'
+                    : ''
+                }`}
+                aria-expanded={false}
+                aria-label="Open Saved Briefs"
+                onClick={openSavedPanel}
+              >
+                <FolderKanban size={16} color="#2dd4bf" />
+                <span className="saved-briefs-label">Saved Briefs</span>
+                <span className="saved-briefs-count">{projects.length}</span>
+                {saveStatus === 'saving' && <span className="save-dot saving" title="Saving..." />}
+                {saveStatus === 'saved' && <span className="save-dot saved" title="Saved to SQLite" />}
+              </button>
+            )}
+
+            {(savedMorph === 'panel' || savedMorph === 'shrinking-panel') && (
+              <div className={`saved-panel-flow ${savedMorph === 'panel' ? 'open' : 'closing'}`}>
+                <div className="saved-panel-flow-inner">
+                  <div
+                    className={`saved-briefs-drawer in-flow ${
+                      savedMorph === 'shrinking-panel' ? 'shrink-out' : 'bloom-in'
+                    }`}
+                    role="dialog"
+                    aria-label="Saved Briefs Switcher"
+                  >
+                    <div className="drawer-top-bar">
+                      <form
+                        className="drawer-rename-form"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          onRenameProject?.();
+                        }}
+                      >
+                        <input
+                          type="text"
+                          className="inline-input"
+                          value={titleDraft}
+                          onChange={(e) => onTitleDraftChange?.(e.target.value)}
+                          placeholder="Active brief title..."
+                          aria-label="Project title"
+                        />
+                        <button type="submit" className="mini-btn resolve" title="Save title">
+                          <Check size={12} />
+                        </button>
+                      </form>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ padding: '5px 10px' }}
+                        onClick={() => closeSavedPanel(() => onNewBrief?.())}
+                      >
+                        <Plus size={12} />
+                        <span>New Brief</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        aria-label="Close Saved Briefs"
+                        onClick={() => closeSavedPanel()}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+
+                    {projects.length > 0 && (
+                      <div className="drawer-search-row">
+                        <Search size={13} className="drawer-search-icon" aria-hidden="true" />
+                        <input
+                          type="text"
+                          className="inline-input drawer-search-input"
+                          value={savedSearchQuery}
+                          onChange={(e) => onSavedSearchChange?.(e.target.value)}
+                          placeholder="Search saved briefs..."
+                          aria-label="Search saved briefs"
+                        />
+                        {savedSearchQuery.trim() && (
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            aria-label="Clear saved briefs search"
+                            onClick={() => onSavedSearchChange?.('')}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {projects.length === 0 ? (
+                      <div className="drawer-empty">
+                        No saved briefs yet. Generate or edit a brief to auto-save it cleanly across refreshes.
+                      </div>
+                    ) : displayedProjects.length === 0 ? (
+                      <div className="drawer-empty">
+                        No saved briefs match "{savedSearchQuery.trim()}".
+                      </div>
+                    ) : (
+                      <ul className="saved-briefs-list">
+                        {displayedProjects.map((p) => {
+                          const isActive = p.id === currentProjectId;
+                          return (
+                            <li
+                              key={p.id}
+                              className={`saved-brief-row ${isActive ? 'active' : ''}`}
+                              onClick={() => closeSavedPanel(() => onSelectProject?.(p.id))}
+                            >
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div className="saved-brief-title">{p.title}</div>
+                                <div className="saved-brief-meta">
+                                  <span className="saved-tone-tag">{p.client_tone}</span>
+                                  <span>{formatShortTimestamp?.(p.updated_at)}</span>
+                                </div>
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span className="saved-brief-score">{p.readiness_score}%</span>
+                                <button
+                                  type="button"
+                                  className="mini-btn del"
+                                  aria-label={`Delete ${p.title}`}
+                                  onClick={(e) => onDeleteProject?.(p.id, e)}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
-            <div className="plate-screw bottom" />
+            )}
           </div>
         </div>
       )}
 
-      {/* STATE 2: SWITCH ON & NO TAB SELECTED YET -> Center Circular Wheel */}
-      {wheelPowerOn && activeSlot === null && (
+      {/* STATE 2: Z-Axis Star Impact Finished & No Tab Selected -> Center Larger Radial Wheel */}
+      {starImpactDone && activeSlot === null && (
         <div key="wheel-open" className="wheel-showcase-card">
           <RadialWheelNav
             tabs={tabs}
             activeSlot={activeSlot}
             onSelectSlot={onChangeSlot}
+            projectTitle={projectTitle}
+            resolvedCount={resolvedHistory.length}
           />
         </div>
       )}
 
       {/* STATE 3: SCROLLABLE OPEN TAB STAGE + ALWAYS-DOCKED BOTTOM-CENTER SWIPE-UP GESTURE */}
-      {wheelPowerOn && activeSlot !== null && (
+      {starImpactDone && activeSlot !== null && (
         <div
           className="active-tabs-shell"
           onTouchStart={(e) => {
@@ -566,6 +769,52 @@ export default function BriefWorkspace({
                 <Copy size={12} />
                 <span>Copy Full Brief</span>
               </button>
+
+              <div className="export-signoff-wrap">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ padding: '6px 12px' }}
+                  aria-expanded={exportMenuOpen}
+                  onClick={() => {
+                    soundFx.playSelectChime();
+                    setExportMenuOpen((v) => !v);
+                  }}
+                >
+                  <FileDown size={12} />
+                  <span>Export Sign-Off</span>
+                </button>
+
+                {exportMenuOpen && (
+                  <div className="export-signoff-menu" role="menu" aria-label="Export Sign-Off Document">
+                    <button
+                      type="button"
+                      className="export-menu-item"
+                      onClick={() => {
+                        soundFx.playResolveSuccess();
+                        setExportMenuOpen(false);
+                        onDownloadSignOffMd?.();
+                      }}
+                    >
+                      <FileDown size={13} color="#2dd4bf" />
+                      <span>Download Markdown (.md)</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="export-menu-item"
+                      onClick={() => {
+                        soundFx.playSelectChime();
+                        setExportMenuOpen(false);
+                        onPrintSignOffPdf?.();
+                      }}
+                    >
+                      <Printer size={13} color="#ff6eb4" />
+                      <span>Print / Save PDF</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <span className="count-pill" style={{ background: clarity.bg, color: clarity.fg, border: `1px solid ${clarity.border}` }}>
                 {clarity.score}%
               </span>
@@ -584,6 +833,161 @@ export default function BriefWorkspace({
               onJumpToTab={(slot) => onChangeSlot(slot)}
             />
           </div>
+
+          {(contradictions.length > 0 || scopeCreep.length > 0) && (
+            <div className="thread-alert-banner" role="region" aria-label="Contradiction and Scope Creep Alert">
+              <div className="thread-alert-head">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <GitCompare size={15} color="#ff6eb4" />
+                  <span className="thread-alert-title">Contradiction &amp; Scope Creep Alert</span>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {contradictions.length > 0 && (
+                    <span className="severity-pill high">
+                      <AlertTriangle size={11} />
+                      <span>{contradictions.length} Conflict{contradictions.length > 1 ? 's' : ''}</span>
+                    </span>
+                  )}
+                  {scopeCreep.length > 0 && (
+                    <span className="scope-creep-pill">
+                      <Plus size={11} />
+                      <span>{scopeCreep.length} Scope Addition{scopeCreep.length > 1 ? 's' : ''}</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {contradictions.length > 0 && (
+                <div className="diff-cards-stack">
+                  {contradictions.map((c) => (
+                    <div key={c.id} className="diff-alert-card conflict">
+                      <div className="row-between" style={{ marginBottom: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="badge-pillar">{c.pillar}</span>
+                          <span className={`severity-pill ${c.severity || 'medium'}`}>
+                            {(c.severity || 'medium').toUpperCase()} CONFLICT
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          title="Dismiss alert"
+                          onClick={() => onDismissContradiction?.(c.id)}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+
+                      <div className="diff-quote-grid">
+                        <div
+                          className="diff-quote-box prev"
+                          onClick={() => onTraceQuote?.(c.id, 'conflict')}
+                          title="Trace previous quote in Evidence Highlight View"
+                        >
+                          <div className="diff-box-label">Previous Confirmed</div>
+                          <div className="diff-box-fact">{c.previous_fact}</div>
+                          <div className="diff-box-quote">“{c.previous_quote}”</div>
+                        </div>
+
+                        <div
+                          className="diff-quote-box next"
+                          onClick={() => onTraceQuote?.(c.id, 'conflict')}
+                          title="Trace follow-up quote in Evidence Highlight View"
+                        >
+                          <div className="diff-box-label">New Follow-Up Claim</div>
+                          <div className="diff-box-fact">{c.new_claim}</div>
+                          <div className="diff-box-quote">“{c.new_quote}”</div>
+                        </div>
+                      </div>
+
+                      <div className="diff-actions-row">
+                        <button
+                          type="button"
+                          className="btn btn-emerald"
+                          onClick={() => {
+                            soundFx.playResolveSuccess();
+                            onAcceptContradiction?.(c);
+                          }}
+                        >
+                          <Check size={12} />
+                          <span>Accept Change</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => {
+                            soundFx.playSelectChime();
+                            onFlagContradiction?.(c);
+                          }}
+                        >
+                          <Flag size={12} />
+                          <span>Flag as Change Request</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {scopeCreep.length > 0 && (
+                <div className="diff-cards-stack" style={{ marginTop: contradictions.length > 0 ? 10 : 0 }}>
+                  {scopeCreep.map((s) => (
+                    <div key={s.id} className="diff-alert-card creep">
+                      <div className="row-between" style={{ marginBottom: 6 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="badge-verified">{s.pillar}</span>
+                          <span className="scope-creep-pill">NEW SCOPE CREEP</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          title="Dismiss scope addition"
+                          onClick={() => onDismissScopeCreep?.(s.id)}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+
+                      <div
+                        className="diff-quote-box next"
+                        style={{ marginBottom: 8 }}
+                        onClick={() => onTraceQuote?.(s.id, 'creep')}
+                        title="Trace follow-up quote in Evidence Highlight View"
+                      >
+                        <div className="diff-box-fact">{s.item}</div>
+                        <div className="diff-box-quote">“{s.new_quote}”</div>
+                      </div>
+
+                      <div className="diff-actions-row">
+                        <button
+                          type="button"
+                          className="btn btn-emerald"
+                          onClick={() => {
+                            soundFx.playResolveSuccess();
+                            onAcceptScopeCreep?.(s);
+                          }}
+                        >
+                          <Check size={12} />
+                          <span>Accept Change</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => {
+                            soundFx.playSelectChime();
+                            onFlagScopeCreep?.(s);
+                          }}
+                        >
+                          <Flag size={12} />
+                          <span>Flag as Change Request</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {confirmedRequirements.length === 0 ? (
             <div className="brief-item" style={{ textAlign: 'center', color: 'var(--text-soft)', fontSize: 12 }}>
@@ -637,6 +1041,36 @@ export default function BriefWorkspace({
                                 <span className="badge-quote">
                                   “{item.exactQuote}” <LocateFixed size={10} style={{ display: 'inline', marginLeft: 3 }} />
                                 </span>
+                                <div className="quote-teach-controls" onClick={(e) => e.stopPropagation()}>
+                                  <select
+                                    className="teach-pillar-select"
+                                    aria-label={`Reclassify pillar for ${item.exactQuote}`}
+                                    value={item.pillar || ''}
+                                    onChange={(e) => {
+                                      const nextPillar = e.target.value;
+                                      if (!nextPillar) return;
+                                      soundFx.playResolveSuccess();
+                                      onReclassifyQuote?.(item.id, nextPillar);
+                                    }}
+                                  >
+                                    <option value="">Teach Pillar…</option>
+                                    {SIX_PILLARS.map((p) => (
+                                      <option key={p.id} value={p.id}>{p.name}</option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    className="mini-btn teach-filler-btn"
+                                    title="Mark as conversational filler (suppresses future false extraction)"
+                                    onClick={() => {
+                                      soundFx.playSelectChime();
+                                      onMarkFiller?.('confirmed', item.id, item.exactQuote);
+                                    }}
+                                  >
+                                    <Ban size={10} />
+                                    <span>Mark Filler</span>
+                                  </button>
+                                </div>
                               </>
                             ) : (
                               <span className="badge-verified">
@@ -660,6 +1094,48 @@ export default function BriefWorkspace({
                 );
               })}
             </ul>
+          )}
+
+          {resolvedHistory.length > 0 && (
+            <div className="audit-log-strip">
+              <div className="audit-log-head">
+                <History size={13} color="#5eead4" />
+                <span>Resolved Ambiguity Audit Log ({resolvedHistory.length})</span>
+              </div>
+              <ul className="audit-log-list">
+                {resolvedHistory.map((entry) => (
+                  <li key={entry.id} className="audit-log-item">
+                    <span className="audit-origin">
+                      {entry.sourceType === 'missing'
+                        ? `Missing · ${entry.targetLabel}`
+                        : `"${entry.originalQuote || entry.targetLabel}"`}
+                    </span>
+                    <span className="audit-arrow">→</span>
+                    <span className="audit-answer">{entry.resolution}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {brainInfo && (brainInfo.learnedCount > 0 || brainInfo.userCorrectionCount > 0) && (
+            <div className="brain-margin-strip">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 700, color: '#a5b4fc' }}>
+                <Cpu size={12} color="#818cf8" />
+                <span>
+                  Active ML Brain: {brainInfo.userCorrectionCount || 0} user corrections • {brainInfo.learnedCount || 0} total learned
+                </span>
+              </div>
+              {brainInfo.classMargins && Object.keys(brainInfo.classMargins).length > 0 && (
+                <div className="brain-margins-row">
+                  {Object.entries(brainInfo.classMargins).slice(0, 6).map(([cls, val]) => (
+                    <span key={cls} className="margin-chip">
+                      {cls.replace('-functionality', '').replace('-ambiguous', '')}: {Math.round(val * 100)}%
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
 
           <InlineAdd placeholder="Add a confirmed client requirement..." onAdd={onAddConfirmed} />
@@ -755,6 +1231,19 @@ export default function BriefWorkspace({
                               <Check size={12} />
                               <span>Resolve</span>
                             </button>
+                            {item.exactQuote && (
+                              <button
+                                type="button"
+                                className="mini-btn teach-filler-btn"
+                                title="Mark false positive as conversational filler"
+                                onClick={() => {
+                                  soundFx.playSelectChime();
+                                  onMarkFiller?.('unclear', item.id, item.exactQuote);
+                                }}
+                              >
+                                <Ban size={11} />
+                              </button>
+                            )}
                             <button type="button" className="mini-btn" onClick={() => setEditing({ section: 'unclear', id: item.id, value: item.reason })}>
                               <Pencil size={12} />
                             </button>
@@ -766,10 +1255,11 @@ export default function BriefWorkspace({
 
                         {isResolving && (
                           <ResolveBox
+                            allowPillarSelect={true}
                             label={`Client answer clarifying "${item.exactQuote || 'this ambiguity'}":`}
                             placeholder="Enter concrete client decision..."
-                            onResolve={(ans) => {
-                              onResolveUnclear(item.id, ans);
+                            onResolve={(ans, targetPillar) => {
+                              onResolveUnclear(item.id, ans, targetPillar);
                               setResolving(null);
                             }}
                             onCancel={() => setResolving(null)}

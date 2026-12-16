@@ -163,12 +163,12 @@ class SoundEngine {
     this._noiseImpulse(ctx, t + 0.046, 0.009, 0.0014, 'bandpass', 3450, 1.6, 0.28);
   }
 
-  playCountdownBeep(step = 3) {
+  playCountdownBeep(step = 3, delaySec = 0) {
     const ctx = this._ensureCtx();
     if (!ctx) return;
-    const t = ctx.currentTime;
+    const t = ctx.currentTime + Math.max(0, delaySec);
 
-    // Pure Mission-Control Telemetry Countdown Beep (3 & 2 steady pitch, 1 final ignition lock pitch)
+    // Pure Mission-Control Telemetry Countdown Beep (3 & 2 crisp tick, 1 final ignition lock pitch)
     const baseFreq = step === 1 ? 1174.66 : step === 2 ? 783.99 : 698.46;
     const harmonic = baseFreq * 1.5;
 
@@ -177,10 +177,10 @@ class SoundEngine {
       const gain = ctx.createGain();
       osc.type = idx === 0 ? 'triangle' : 'sine';
       osc.frequency.setValueAtTime(freq, t);
-      const peak = idx === 0 ? 0.24 : 0.085;
-      const dur = step === 1 ? 0.38 : 0.22;
+      const peak = idx === 0 ? 0.25 : 0.09;
+      const dur = step === 1 ? 0.26 : 0.16;
       gain.gain.setValueAtTime(0.0001, t);
-      gain.gain.linearRampToValueAtTime(peak, t + 0.01);
+      gain.gain.linearRampToValueAtTime(peak, t + 0.004);
       gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
       osc.connect(gain);
       gain.connect(ctx.destination);
@@ -188,8 +188,8 @@ class SoundEngine {
       osc.stop(t + dur + 0.02);
     });
 
-    // Crisp radio comms click transient at start of each beat
-    this._noiseImpulse(ctx, t, 0.01, 0.0018, 'bandpass', 2600, 2.0, 0.22);
+    // Crisp radio comms click transient aligned to digit pop
+    this._noiseImpulse(ctx, t, 0.009, 0.0016, 'bandpass', 2600, 2.0, 0.24);
   }
 
   playRocketLaunch(dur = 3.9) {
@@ -315,6 +315,71 @@ class SoundEngine {
       gain.connect(ctx.destination);
       osc.start(start);
       osc.stop(start + 0.16);
+    });
+  }
+
+  playStarImpact() {
+    const ctx = this._ensureCtx();
+    if (!ctx) return;
+
+    const t = ctx.currentTime;
+    // 1. Z-axis cosmic light-streak incoming whoosh (0s -> 0.52s)
+    const dur = 0.54;
+    const count = Math.floor(ctx.sampleRate * dur);
+    const buf = ctx.createBuffer(1, count, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < count; i += 1) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(380, t);
+    filter.frequency.exponentialRampToValueAtTime(3400, t + 0.48);
+    filter.Q.setValueAtTime(1.6, t);
+
+    const whooshGain = ctx.createGain();
+    whooshGain.gain.setValueAtTime(0.0001, t);
+    whooshGain.gain.exponentialRampToValueAtTime(0.085, t + 0.44);
+    whooshGain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+    src.connect(filter);
+    filter.connect(whooshGain);
+    whooshGain.connect(ctx.destination);
+    src.start(t);
+    src.stop(t + dur + 0.02);
+
+    // 2. Soft sub-thump on screen impact (~0.48s)
+    const impactAt = t + 0.47;
+    const subOsc = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    subOsc.type = 'sine';
+    subOsc.frequency.setValueAtTime(138, impactAt);
+    subOsc.frequency.exponentialRampToValueAtTime(52, impactAt + 0.22);
+    subGain.gain.setValueAtTime(0.0001, impactAt);
+    subGain.gain.linearRampToValueAtTime(0.16, impactAt + 0.014);
+    subGain.gain.exponentialRampToValueAtTime(0.0001, impactAt + 0.26);
+    subOsc.connect(subGain);
+    subGain.connect(ctx.destination);
+    subOsc.start(impactAt);
+    subOsc.stop(impactAt + 0.28);
+
+    // 3. Crystalline star-burst bloom chord into wheel open
+    [523.25, 783.99, 1046.5, 1318.5].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = impactAt + idx * 0.028;
+      osc.type = idx % 2 === 0 ? 'sine' : 'triangle';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(0.048, start + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.45);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.48);
     });
   }
 }

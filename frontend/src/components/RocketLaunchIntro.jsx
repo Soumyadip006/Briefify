@@ -23,6 +23,7 @@ export default function RocketLaunchIntro({ onComplete }) {
   const hostRef = useRef(null);
   const stageRef = useRef('ready');
   const timersRef = useRef([]);
+  const countdownRafRef = useRef(0);
 
   // Stages: 'ready' | 'countdown' | 'liftoff' | 'galaxy' | 'welcome' | 'exiting'
   const [stage, setStage] = useState('ready');
@@ -36,6 +37,7 @@ export default function RocketLaunchIntro({ onComplete }) {
 
   useEffect(() => {
     return () => {
+      if (countdownRafRef.current) cancelAnimationFrame(countdownRafRef.current);
       timersRef.current.forEach((id) => clearTimeout(id));
     };
   }, []);
@@ -588,7 +590,7 @@ export default function RocketLaunchIntro({ onComplete }) {
         rocketGroup.position.set(0, 0.52, 0);
       } else if (cur === 'liftoff') {
         flightElapsed += dt;
-        const p = Math.min(1, flightElapsed / 2.35);
+        const p = Math.min(1, flightElapsed / 2.15);
         const accel = p * p;
 
         // Release umbilical swing arm & radial hold-down clamps cleanly at T-0!
@@ -601,9 +603,26 @@ export default function RocketLaunchIntro({ onComplete }) {
         // Drop launchpad platform & tower below as rocket accelerates upward into space
         launchpadGroup.position.y = -accel * 18;
 
+        // Reveal distant spiral galaxy quietly ahead along the exact flight vector
+        if (p > 0.55) {
+          const preReveal = (p - 0.55) / 0.45;
+          galaxyGroup.visible = true;
+          galaxyGroup.position.set(0.08, 12.2, -38.5);
+          galaxyGroup.rotation.x = Math.PI * 0.28;
+          galaxyGroup.rotation.z = -Math.PI * 0.08;
+          galaxyGroup.rotation.y += dt * 0.2;
+          galMat.opacity = preReveal * 0.45;
+          coreBulgeMat.opacity = preReveal * 0.24;
+          outerNebulaMat.opacity = preReveal * 0.16;
+        } else {
+          galaxyGroup.visible = false;
+        }
+
         // Erupt realistic turbulent multi-layer rocket fire!
         flameGroup.visible = true;
         fireParticles.visible = true;
+        flameOuterMat.opacity = 0.78;
+        flameMidMat.opacity = 0.88;
         fireMat.opacity = 0.94;
         thrusterLight.intensity = 12 + Math.random() * 5;
 
@@ -612,22 +631,26 @@ export default function RocketLaunchIntro({ onComplete }) {
         flameMid.scale.set(0.95 * turb, (1.05 + accel * 0.9) * turb, 0.95 * turb);
         flameCore.scale.set(1.0, 0.9 + Math.random() * 0.22, 1.0);
 
-        // Rocket lifts off & flies straight through deep star-filled space
-        rocketGroup.position.y = 0.52 + accel * 7.8;
-        rocketGroup.position.z = -accel * 15;
-        rocketGroup.rotation.x = -accel * 0.36;
-        rocketGroup.rotation.y += dt * (0.65 + accel * 1.6);
-        rocketGroup.scale.setScalar(Math.max(0.28, 1 - accel * 0.6));
+        // Rocket climbs upward-and-forward (+Y, -Z) pitched cleanly into its trajectory
+        rocketGroup.position.x = 0;
+        rocketGroup.position.y = 0.52 + accel * 7.2;
+        rocketGroup.position.z = -accel * 13.5;
+        rocketGroup.rotation.x = -accel * 0.68;
+        rocketGroup.rotation.y += dt * (0.65 + accel * 1.35);
+        rocketGroup.scale.setScalar(Math.max(0.44, 1 - accel * 0.56));
 
-        const shake = Math.max(0, (1 - p * 1.35) * 0.065);
+        const shake = Math.max(0, (1 - p * 1.35) * 0.06);
         camera.position.x = (Math.random() - 0.5) * shake;
-        camera.position.y = 0.35 + accel * 2.5 + (Math.random() - 0.5) * shake;
-        camera.lookAt(0, 0.5 + accel * 5.2, -accel * 15);
+        camera.position.y = 0.35 + accel * 3.8 + (Math.random() - 0.5) * shake;
+        camera.position.z = 9.8 - accel * 6.8;
+        camera.lookAt(0, 0.5 + accel * 6.2, -accel * 13.5);
 
         const posArr = starGeo.attributes.position.array;
         for (let i = 0; i < starCount; i += 1) {
-          posArr[i * 3 + 1] -= dt * (8 + accel * 42);
+          posArr[i * 3 + 1] -= dt * (8 + accel * 34);
+          posArr[i * 3 + 2] += dt * (2 + accel * 16);
           if (posArr[i * 3 + 1] < -35) posArr[i * 3 + 1] = 35;
+          if (posArr[i * 3 + 2] > 6) posArr[i * 3 + 2] = -84;
         }
         starGeo.attributes.position.needsUpdate = true;
 
@@ -645,35 +668,64 @@ export default function RocketLaunchIntro({ onComplete }) {
         fireGeo.attributes.position.needsUpdate = true;
       } else if (cur === 'galaxy') {
         galaxyElapsed += dt;
-        const g = Math.min(1, galaxyElapsed / 1.75);
+        const g = Math.min(1, galaxyElapsed / 1.95);
+        const gEase = g * (2 - g); // smooth deceleration into galactic core
         launchpadGroup.visible = false;
 
+        // Keep Briefify galaxy positioned ahead along flight path & bring arms forward slightly
         galaxyGroup.visible = true;
-        galaxyGroup.rotation.y += dt * 0.26;
-        galaxyGroup.position.z = -58 + g * 46;
-        galaxyGroup.position.y = 5.4 - g * 4.4;
-        galMat.opacity = Math.min(0.95, g * 1.45);
-        coreBulgeMat.opacity = Math.min(0.68, g * 1.0);
-        outerNebulaMat.opacity = Math.min(0.32, g * 0.5);
+        galaxyGroup.rotation.x = Math.PI * 0.28;
+        galaxyGroup.rotation.z = -Math.PI * 0.08;
+        galaxyGroup.rotation.y += dt * 0.28;
+        galaxyGroup.position.x = 0.08;
+        galaxyGroup.position.y = 12.2 - gEase * 0.8;
+        galaxyGroup.position.z = -38.5 + gEase * 6.5;
+        galMat.opacity = Math.min(0.96, 0.45 + gEase * 0.51);
+        coreBulgeMat.opacity = Math.min(0.9, 0.24 + gEase * 0.66);
+        outerNebulaMat.opacity = Math.min(0.42, 0.16 + gEase * 0.26);
+        coreBulge.scale.set(9.5 + gEase * 3.0, 5.2 + gEase * 1.8, 1);
 
-        rocketGroup.position.z = -15 - g * 18;
-        rocketGroup.position.y = 8.32 - g * 4.5;
-        rocketGroup.scale.setScalar(Math.max(0.05, 0.4 - g * 0.34));
+        // Continue rocket strictly along its upward-forward (+Y, -Z) vector directly INSIDE core!
+        rocketGroup.position.x = gEase * 0.08;
+        rocketGroup.position.y = 7.72 + gEase * 3.68;
+        rocketGroup.position.z = -13.5 - gEase * 18.5;
+        rocketGroup.rotation.x = -0.68 - gEase * 0.4;
+        rocketGroup.rotation.y += dt * 1.45;
+        rocketGroup.scale.setScalar(Math.max(0.13, 0.44 - gEase * 0.31));
+
+        flameGroup.visible = true;
+        fireParticles.visible = true;
+        const fadeIntoCore = g > 0.8 ? Math.max(0.18, 1 - (g - 0.8) / 0.2) : 1;
+        flameOuterMat.opacity = 0.78 * fadeIntoCore;
+        flameMidMat.opacity = 0.88 * fadeIntoCore;
+        fireMat.opacity = 0.9 * fadeIntoCore;
+        thrusterLight.intensity = (11 + Math.random() * 4) * fadeIntoCore;
+
         const turb = 0.88 + Math.random() * 0.22;
-        flameOuter.scale.set(turb, 1.5 * turb, turb);
-        flameMid.scale.set(turb, 1.25 * turb, turb);
+        flameOuter.scale.set(turb, 1.45 * turb, turb);
+        flameMid.scale.set(turb, 1.2 * turb, turb);
 
-        camera.position.x += (0 - camera.position.x) * 0.1;
-        camera.lookAt(0.1, galaxyGroup.position.y, galaxyGroup.position.z);
+        // Smooth camera dive trailing rocket toward the spiral galaxy center (zero snap!)
+        camera.position.x += (0.04 - camera.position.x) * 0.08;
+        camera.position.y = 4.15 + gEase * 4.45;
+        camera.position.z = 3.0 - gEase * 14.5;
+        camera.lookAt(0.08 * gEase, 6.7 + gEase * 4.7, -13.5 - gEase * 18.5);
 
         const posArr = starGeo.attributes.position.array;
         for (let i = 0; i < starCount; i += 1) {
-          posArr[i * 3 + 1] -= dt * 28;
+          posArr[i * 3 + 1] -= dt * 14;
+          posArr[i * 3 + 2] += dt * 24;
           if (posArr[i * 3 + 1] < -35) posArr[i * 3 + 1] = 35;
+          if (posArr[i * 3 + 2] > 6) posArr[i * 3 + 2] = -84;
         }
         starGeo.attributes.position.needsUpdate = true;
       } else {
-        flameGroup.visible = false;
+        // Welcome & exiting: rocket continues gently deeper inside the bright core
+        rocketGroup.position.z = Math.max(-35.5, rocketGroup.position.z - dt * 1.6);
+        rocketGroup.scale.setScalar(Math.max(0.05, rocketGroup.scale.x - dt * 0.06));
+        flameOuterMat.opacity = Math.max(0, flameOuterMat.opacity - dt * 1.4);
+        flameMidMat.opacity = Math.max(0, flameMidMat.opacity - dt * 1.4);
+        if (flameOuterMat.opacity <= 0.02) flameGroup.visible = false;
         fireParticles.visible = false;
         thrusterLight.intensity = 0;
         galaxyGroup.visible = true;
@@ -752,42 +804,55 @@ export default function RocketLaunchIntro({ onComplete }) {
     if (stageRef.current !== 'ready') return;
     soundFx.playButtonTap();
     setStageBoth('countdown');
-    setCountdownVal(3);
-    soundFx.playCountdownBeep(3);
 
-    const t2 = setTimeout(() => {
-      setCountdownVal(2);
-      soundFx.playCountdownBeep(2);
-    }, 900);
+    // Unified rAF clock locks each visual 3·2·1 snap directly to its audio transient (600ms/beat)
+    const startMs = performance.now();
+    let firedStep = 4;
 
-    const t1 = setTimeout(() => {
-      setCountdownVal(1);
-      soundFx.playCountdownBeep(1);
-    }, 1800);
+    const tickCountdown = (now) => {
+      const elapsed = now - startMs;
+      if (elapsed >= 80 && firedStep === 4) {
+        firedStep = 3;
+        setCountdownVal(3);
+        soundFx.playCountdownBeep(3);
+      } else if (elapsed >= 680 && firedStep === 3) {
+        firedStep = 2;
+        setCountdownVal(2);
+        soundFx.playCountdownBeep(2);
+      } else if (elapsed >= 1280 && firedStep === 2) {
+        firedStep = 1;
+        setCountdownVal(1);
+        soundFx.playCountdownBeep(1);
+      } else if (elapsed >= 1880 && firedStep === 1) {
+        firedStep = 0;
+        countdownRafRef.current = 0;
+        setCountdownVal(null);
+        setStageBoth('liftoff');
+        soundFx.playRocketLaunch(4.2);
+        return;
+      }
+      countdownRafRef.current = requestAnimationFrame(tickCountdown);
+    };
 
-    const tLaunch = setTimeout(() => {
-      setCountdownVal(null);
-      setStageBoth('liftoff');
-      soundFx.playRocketLaunch(4.0);
-    }, 2700);
+    countdownRafRef.current = requestAnimationFrame(tickCountdown);
 
     const tGalaxy = setTimeout(() => {
       setStageBoth('galaxy');
-    }, 5050);
+    }, 4030);
 
     const tWelcome = setTimeout(() => {
       setStageBoth('welcome');
-    }, 6800);
+    }, 5980);
 
     const tExit = setTimeout(() => {
       setStageBoth('exiting');
-    }, 8600);
+    }, 7750);
 
     const tDone = setTimeout(() => {
       onComplete();
-    }, 9150);
+    }, 8300);
 
-    timersRef.current.push(t2, t1, tLaunch, tGalaxy, tWelcome, tExit, tDone);
+    timersRef.current.push(tGalaxy, tWelcome, tExit, tDone);
   };
 
   const isBlurred = stage === 'welcome' || stage === 'exiting';
