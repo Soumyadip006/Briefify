@@ -636,8 +636,20 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 5px;
-  flex: 1;
+  flex: 1 1 0%;
   min-width: 0;
+}
+
+.drawer-rename-form .inline-input {
+  flex: 1 1 0%;
+  width: 0;
+  min-width: 0;
+}
+
+.drawer-rename-form .mini-btn,
+.drawer-top-bar > .btn,
+.drawer-top-bar > .mini-btn {
+  flex-shrink: 0;
 }
 
 .drawer-search-row {
@@ -2918,10 +2930,11 @@ mark.hl-both {
 
   .drawer-top-bar {
     flex-wrap: wrap;
+    justify-content: space-between;
   }
 
   .drawer-rename-form {
-    flex: 1 1 180px;
+    flex: 1 1 100%;
   }
 
   .ml-brain-badge {
@@ -3039,12 +3052,17 @@ mark.hl-both {
     border-radius: 15px;
   }
 
+  .drawer-top-bar > .btn {
+    flex: 1;
+    justify-content: center;
+  }
+
   .radial-wheel-stage {
-    width: min(340px, calc(100vw - 26px));
+    width: min(334px, calc(100vw - 28px));
   }
 
   .radial-wheel-svg {
-    max-width: min(340px, calc(100vw - 26px));
+    max-width: min(334px, calc(100vw - 28px));
   }
 
   .score-tab-layout {
