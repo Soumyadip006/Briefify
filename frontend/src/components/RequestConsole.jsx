@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Cpu, Eye, Loader2, MessageSquarePlus, Minimize2, Play, Sparkles, Trash2, X } from 'lucide-react';
+import { Eye, Loader2, MessageSquarePlus, Minimize2, Play, Sparkles, Trash2, X } from 'lucide-react';
 import { isQuoteVerified } from '../utils/briefHelpers';
 import { soundFx } from '../utils/soundFx';
 
@@ -116,7 +116,6 @@ export default function RequestConsole({
   activePresetId,
   domainProfiles = DEFAULT_DOMAIN_PROFILES,
   domainProfile = 'general',
-  brainInfo = null,
   inputText,
   analyzedText,
   isAnalyzing,
@@ -346,25 +345,6 @@ export default function RequestConsole({
         <div className="domain-profile-bar" role="radiogroup" aria-label="Domain Pillar Profile">
           <div className="domain-bar-head">
             <span className="domain-bar-label">Domain Profile</span>
-            {brainInfo && (
-              <span
-                className="ml-brain-badge"
-                title={
-                  brainInfo.classMargins && Object.keys(brainInfo.classMargins).length
-                    ? `Avg Margins: ${Object.entries(brainInfo.classMargins)
-                        .slice(0, 4)
-                        .map(([k, v]) => `${k}:${Math.round(v * 100)}%`)
-                        .join(' | ')}`
-                    : 'Active-learning Hybrid ML Brain'
-                }
-              >
-                <Cpu size={11} />
-                <span>
-                  {brainInfo.baseCorpusSize || 324} trained • +{brainInfo.learnedCount || 0} learned • {brainInfo.userCorrectionCount || 0} taught
-                  {brainInfo.cvAccuracy ? ` • ${Math.round(brainInfo.cvAccuracy * 100)}% CV` : ''}
-                </span>
-              </span>
-            )}
           </div>
           <div className="domain-pills-row">
             {(domainProfiles && domainProfiles.length ? domainProfiles : DEFAULT_DOMAIN_PROFILES).map((prof) => (

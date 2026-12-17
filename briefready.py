@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import ipaddress
 import json
 import mimetypes
 import os
@@ -15,6 +16,7 @@ import re
 import socket
 import sqlite3
 import threading
+import time
 import uuid
 import webbrowser
 from datetime import datetime, timezone
@@ -39,15 +41,31 @@ from ml_engine import (
     reset_learned_memory,
 )
 from security import (
+    GUEST_TTL_SECONDS,
     MAX_JSON_BODY_BYTES,
+    SESSION_TTL_SECONDS,
+    FailedLoginTracker,
     SlidingWindowRateLimiter,
     escape_sql_like,
     has_attack_payload,
+    hash_password,
     issue_csrf_token,
+    issue_guest_token,
+    issue_session_token,
+    parse_session_expiry,
     redact_secrets,
+    restrict_file_permissions,
+    sanitize_and_redact_structure,
     sanitize_plain_text,
+    token_digest,
+    validate_display_name,
+    validate_email,
+    validate_password,
     validate_project_id,
     verify_csrf_token,
+    verify_guest_token,
+    verify_password,
+    verify_session_token,
 )
 import presets as _presets_mod
 
@@ -56,8 +74,19 @@ FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
 PROJECTS_DB_PATH = os.path.join(BASE_DIR, "projects_store.db")
 _DB_LOCK = threading.Lock()
 _RATE_LIMITER = SlidingWindowRateLimiter()
+_LOGIN_LOCKOUT = FailedLoginTracker(max_failures=5, window_sec=300.0, lockout_sec=60.0)
 _ALLOWED_TONES = {"whatsapp", "email", "bullets"}
-_SENSITIVE_PROBE_EXTS = (".py", ".db", ".wal", ".shm", ".json", ".npz", ".env", ".sql", ".bak", ".log", ".key", ".pem", ".yml", ".yaml")
+DEMO_USER_ID = "usr-demo"
+DEMO_ACCOUNT_EMAIL = "supernova123@briefify.app"
+DEMO_ACCOUNT_PASSWORD = "Obscura"
+DEMO_DISPLAY_NAME = "DEMO"
+_DEMO_PASSWORD_HASH = hash_password(DEMO_ACCOUNT_PASSWORD)
+_DUMMY_PASSWORD_HASH = hash_password("dummy-timing-equalizer-2026")
+_SENSITIVE_PROBE_EXTS = (
+    ".py", ".pyc", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3",
+    ".wal", ".shm", ".json", ".npz", ".env", ".sql", ".bak", ".log",
+    ".key", ".pem", ".yml", ".yaml", ".map",
+)
 _CSP_POLICY = (
     "default-src 'self'; "
     "script-src 'self'; "
@@ -75,6 +104,12 @@ _CSP_POLICY = (
 def _connect_db() -> sqlite3.Connection:
     conn = sqlite3.connect(PROJECTS_DB_PATH, timeout=5.0)
     conn.execute("PRAGMA busy_timeout = 3000")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA secure_delete = ON")
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.DatabaseError:
+        pass
     return conn
 
 
@@ -82,8 +117,21 @@ def _init_projects_db() -> None:
     with _connect_db() as conn:
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                display_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                is_demo INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS projects (
                 id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL DEFAULT 'guest',
                 title TEXT NOT NULL,
                 client_tone TEXT NOT NULL,
                 readiness_score INTEGER NOT NULL,
@@ -95,7 +143,217 @@ def _init_projects_db() -> None:
             )
             """
         )
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(projects)").fetchall()}
+        if "owner_id" not in cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'guest'")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_projects_owner_updated ON projects(owner_id, updated_at DESC)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS revoked_sessions (
+                token_hash TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute("DELETE FROM revoked_sessions WHERE expires_at < ?", (int(time.time()),))
+
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        existing_demo = conn.execute(
+            "SELECT email, display_name FROM users WHERE id = ?",
+            (DEMO_USER_ID,),
+        ).fetchone()
+        was_new_demo = existing_demo is None
+        if was_new_demo:
+            conn.execute(
+                """
+                INSERT INTO users (id, email, display_name, password_hash, is_demo, created_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    DEMO_USER_ID,
+                    DEMO_ACCOUNT_EMAIL,
+                    DEMO_DISPLAY_NAME,
+                    _DEMO_PASSWORD_HASH,
+                    now_iso,
+                ),
+            )
+        elif existing_demo[0] != DEMO_ACCOUNT_EMAIL or existing_demo[1] != DEMO_DISPLAY_NAME:
+            conn.execute(
+                """
+                UPDATE users
+                SET email = ?, display_name = ?, password_hash = ?, is_demo = 1
+                WHERE id = ?
+                """,
+                (DEMO_ACCOUNT_EMAIL, DEMO_DISPLAY_NAME, _DEMO_PASSWORD_HASH, DEMO_USER_ID),
+            )
+        if was_new_demo:
+            demo_seeds = [
+                (
+                    "proj-demo-saas",
+                    "SaaS Client Portal (Demo)",
+                    "web-saas",
+                    "Build a 6-view SaaS analytics portal with multi-tenant RBAC, OAuth, REST API, pricing tiers, free trial, and CI/CD staging. Brand assets will be provided by client. Budget $12,000, launch Aug 15, 2026.",
+                ),
+                (
+                    "proj-demo-mobile",
+                    "Mobile Fitness App (Demo)",
+                    "mobile-app",
+                    "Build a 6-screen Flutter iOS and Android fitness app distributed via TestFlight and App Store with push notifications and offline sync. Budget is $10,500 USD and launch is October 10, 2026.",
+                ),
+            ]
+            for seed_id, seed_title, seed_profile, seed_text in demo_seeds:
+                analyzed = analyze_client_request(seed_text, use_ml=False, domain_profile=seed_profile)
+                clarity = calculate_clarity_score(
+                    len(analyzed["confirmedRequirements"]),
+                    len(analyzed["unclearWording"]),
+                    len(analyzed["missingDecisions"]),
+                )["score"]
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO projects (
+                        id, owner_id, title, client_tone, readiness_score, raw_text, analyzed_text,
+                        brief_json, resolved_history_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        seed_id,
+                        DEMO_USER_ID,
+                        seed_title,
+                        analyzed.get("detectedTone", "whatsapp"),
+                        int(clarity),
+                        seed_text,
+                        seed_text,
+                        json.dumps(
+                            {
+                                "confirmedRequirements": analyzed["confirmedRequirements"],
+                                "unclearWording": analyzed["unclearWording"],
+                                "missingDecisions": analyzed["missingDecisions"],
+                                "deliverables": analyzed["deliverables"],
+                                "clientQuestions": analyzed["clientQuestions"],
+                                "contradictions": [],
+                                "scopeCreep": [],
+                                "domainProfile": seed_profile,
+                                "engine": "hybrid-ml",
+                            }
+                        ),
+                        "[]",
+                        now_iso,
+                    ),
+                )
         conn.commit()
+    for suffix in ("", "-wal", "-shm"):
+        restrict_file_permissions(PROJECTS_DB_PATH + suffix)
+
+
+def get_user_by_id(user_id: str) -> dict | None:
+    if not user_id:
+        return None
+    with _DB_LOCK:
+        _init_projects_db()
+        with _connect_db() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT id, email, display_name, is_demo, created_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "email": row["email"],
+        "displayName": row["display_name"],
+        "isDemo": bool(row["is_demo"]),
+        "createdAt": row["created_at"],
+    }
+
+
+def revoke_session_token(token: str | None) -> None:
+    if not token or not isinstance(token, str):
+        return
+    exp = parse_session_expiry(token) or (int(time.time()) + SESSION_TTL_SECONDS)
+    digest = token_digest(token)
+    with _DB_LOCK:
+        _init_projects_db()
+        with _connect_db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO revoked_sessions (token_hash, expires_at) VALUES (?, ?)",
+                (digest, exp),
+            )
+            conn.commit()
+
+
+def is_session_revoked(token: str | None) -> bool:
+    if not token or not isinstance(token, str):
+        return False
+    digest = token_digest(token)
+    with _DB_LOCK:
+        _init_projects_db()
+        with _connect_db() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM revoked_sessions WHERE token_hash = ? AND expires_at >= ?",
+                (digest, int(time.time())),
+            ).fetchone()
+    return row is not None
+
+
+def register_user(email: str, display_name: str, password: str) -> dict:
+    clean_email = validate_email(email)
+    clean_name = validate_display_name(display_name)
+    clean_pwd = validate_password(password, email=clean_email, display_name=clean_name)
+    user_id = f"usr-{uuid.uuid4().hex[:12]}"
+    pwd_hash = hash_password(clean_pwd)
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with _DB_LOCK:
+        _init_projects_db()
+        with _connect_db() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO users (id, email, display_name, password_hash, is_demo, created_at)
+                    VALUES (?, ?, ?, ?, 0, ?)
+                    """,
+                    (user_id, clean_email, clean_name, pwd_hash, now_iso),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("An account with this email already exists.") from exc
+    return {
+        "id": user_id,
+        "email": clean_email,
+        "displayName": clean_name,
+        "isDemo": False,
+        "createdAt": now_iso,
+    }
+
+
+def authenticate_user(email: str, password: str) -> dict | None:
+    clean_email = sanitize_plain_text(email, max_len=190).lower()
+    raw_pwd = str(password or "")
+    if not clean_email or not raw_pwd:
+        return None
+    with _DB_LOCK:
+        _init_projects_db()
+        with _connect_db() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT id, email, display_name, password_hash, is_demo, created_at FROM users WHERE email = ?",
+                (clean_email,),
+            ).fetchone()
+    if row is None:
+        # Equalize response timing to prevent email-enumeration side-channel
+        verify_password(raw_pwd, _DUMMY_PASSWORD_HASH)
+        return None
+    if not verify_password(raw_pwd, row["password_hash"]):
+        return None
+    return {
+        "id": row["id"],
+        "email": row["email"],
+        "displayName": row["display_name"],
+        "isDemo": bool(row["is_demo"]),
+        "createdAt": row["created_at"],
+    }
 
 
 def _derive_project_title(raw_text: str, explicit_title: str = "") -> str:
@@ -109,7 +367,7 @@ def _derive_project_title(raw_text: str, explicit_title: str = "") -> str:
     return "Untitled Project Brief"
 
 
-def list_projects(search_query: str = "") -> list[dict]:
+def list_projects(search_query: str = "", owner_id: str = "guest") -> list[dict]:
     cleaned_q = sanitize_plain_text(search_query, max_len=120)
     if cleaned_q and has_attack_payload(cleaned_q):
         raise ValueError("Invalid search query.")
@@ -124,20 +382,25 @@ def list_projects(search_query: str = "") -> list[dict]:
                     """
                     SELECT id, title, client_tone, readiness_score, updated_at
                     FROM projects
-                    WHERE lower(title) LIKE lower(?) ESCAPE '\\'
-                       OR lower(client_tone) LIKE lower(?) ESCAPE '\\'
-                       OR lower(raw_text) LIKE lower(?) ESCAPE '\\'
+                    WHERE owner_id = ?
+                      AND (
+                        lower(title) LIKE lower(?) ESCAPE '\\'
+                        OR lower(client_tone) LIKE lower(?) ESCAPE '\\'
+                        OR lower(raw_text) LIKE lower(?) ESCAPE '\\'
+                      )
                     ORDER BY updated_at DESC
                     """,
-                    (pattern, pattern, pattern),
+                    (owner_id, pattern, pattern, pattern),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     """
                     SELECT id, title, client_tone, readiness_score, updated_at
                     FROM projects
+                    WHERE owner_id = ?
                     ORDER BY updated_at DESC
-                    """
+                    """,
+                    (owner_id,),
                 ).fetchall()
     return [
         {
@@ -151,7 +414,7 @@ def list_projects(search_query: str = "") -> list[dict]:
     ]
 
 
-def get_project(project_id: str) -> dict | None:
+def get_project(project_id: str, owner_id: str = "guest") -> dict | None:
     valid_id = validate_project_id(project_id)
     if not valid_id:
         raise ValueError("Project ID required.")
@@ -164,9 +427,9 @@ def get_project(project_id: str) -> dict | None:
                 SELECT id, title, client_tone, readiness_score, raw_text, analyzed_text,
                        brief_json, resolved_history_json, updated_at
                 FROM projects
-                WHERE id = ?
+                WHERE id = ? AND owner_id = ?
                 """,
-                (valid_id,),
+                (valid_id, owner_id),
             ).fetchone()
     if row is None:
         return None
@@ -193,7 +456,7 @@ def get_project(project_id: str) -> dict | None:
     }
 
 
-def upsert_project(payload: dict) -> dict:
+def upsert_project(payload: dict, owner_id: str = "guest") -> dict:
     raw_text = redact_secrets(
         sanitize_plain_text(
             payload.get("raw_text") if payload.get("raw_text") is not None else (payload.get("rawText") or ""),
@@ -234,14 +497,27 @@ def upsert_project(payload: dict) -> dict:
     if resolved_history is None:
         resolved_history = payload.get("resolved_history") or []
 
-    for seq in (confirmed, unclear, missing, deliverables, questions, resolved_history):
+    for seq in (
+        confirmed,
+        unclear,
+        missing,
+        deliverables,
+        questions,
+        contradictions,
+        scope_creep,
+        resolved_history,
+    ):
         if not isinstance(seq, list):
             raise ValueError("Invalid brief payload structure.")
-        for entry in seq[:150]:
-            if isinstance(entry, dict):
-                for val in entry.values():
-                    if isinstance(val, str) and has_attack_payload(val):
-                        raise ValueError("Rejected unsafe payload content.")
+
+    confirmed = sanitize_and_redact_structure(confirmed, max_items=200, max_str_len=2000)
+    unclear = sanitize_and_redact_structure(unclear, max_items=200, max_str_len=2000)
+    missing = sanitize_and_redact_structure(missing, max_items=100, max_str_len=2000)
+    deliverables = sanitize_and_redact_structure(deliverables, max_items=200, max_str_len=2000)
+    questions = sanitize_and_redact_structure(questions, max_items=200, max_str_len=2000)
+    contradictions = sanitize_and_redact_structure(contradictions, max_items=100, max_str_len=2000)
+    scope_creep = sanitize_and_redact_structure(scope_creep, max_items=100, max_str_len=2000)
+    resolved_history = sanitize_and_redact_structure(resolved_history, max_items=200, max_str_len=2000)
 
     raw_tone = str(payload.get("client_tone") or payload.get("detectedTone") or "whatsapp").strip().lower()
     client_tone = raw_tone if raw_tone in _ALLOWED_TONES else "whatsapp"
@@ -269,12 +545,19 @@ def upsert_project(payload: dict) -> dict:
     with _DB_LOCK:
         _init_projects_db()
         with _connect_db() as conn:
+            if validated_id:
+                existing_owner = conn.execute(
+                    "SELECT owner_id FROM projects WHERE id = ?",
+                    (validated_id,),
+                ).fetchone()
+                if existing_owner is not None and existing_owner[0] != owner_id:
+                    raise PermissionError("Access denied to project brief.")
             conn.execute(
                 """
                 INSERT INTO projects (
-                    id, title, client_tone, readiness_score, raw_text, analyzed_text,
+                    id, owner_id, title, client_tone, readiness_score, raw_text, analyzed_text,
                     brief_json, resolved_history_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     client_tone = excluded.client_tone,
@@ -284,9 +567,11 @@ def upsert_project(payload: dict) -> dict:
                     brief_json = excluded.brief_json,
                     resolved_history_json = excluded.resolved_history_json,
                     updated_at = excluded.updated_at
+                WHERE projects.owner_id = excluded.owner_id
                 """,
                 (
                     project_id,
+                    owner_id,
                     title,
                     client_tone,
                     int(readiness),
@@ -298,18 +583,23 @@ def upsert_project(payload: dict) -> dict:
                 ),
             )
             conn.commit()
+    for suffix in ("", "-wal", "-shm"):
+        restrict_file_permissions(PROJECTS_DB_PATH + suffix)
 
-    return get_project(project_id)
+    return get_project(project_id, owner_id=owner_id)
 
 
-def delete_project(project_id: str) -> bool:
+def delete_project(project_id: str, owner_id: str = "guest") -> bool:
     valid_id = validate_project_id(project_id)
     if not valid_id:
         raise ValueError("Project ID required.")
     with _DB_LOCK:
         _init_projects_db()
         with _connect_db() as conn:
-            cur = conn.execute("DELETE FROM projects WHERE id = ?", (valid_id,))
+            cur = conn.execute(
+                "DELETE FROM projects WHERE id = ? AND owner_id = ?",
+                (valid_id, owner_id),
+            )
             conn.commit()
             return cur.rowcount > 0
 
@@ -318,43 +608,138 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
     server_version = "Briefify"
     sys_version = ""
 
-    def _client_ip(self) -> str:
-        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-        return fwd or (self.client_address[0] if self.client_address else "local")
+    def _is_trusted_proxy_peer(self) -> bool:
+        peer = self.client_address[0] if self.client_address else ""
+        try:
+            addr = ipaddress.ip_address(peer)
+            return bool(addr.is_loopback or addr.is_private)
+        except ValueError:
+            return False
 
-    def _send_security_headers(self, csrf_token: str | None = None, include_csp: bool = False) -> None:
+    def _client_ip(self) -> str:
+        peer = (self.client_address[0] if self.client_address else "local")[:64]
+        if self._is_trusted_proxy_peer():
+            raw_fwd = self.headers.get("X-Forwarded-For") or ""
+            parts = [p.strip() for p in raw_fwd.split(",") if p.strip()]
+            if parts:
+                # Reverse proxy appends true client address to the right
+                return parts[-1][:64]
+        return peer
+
+    def _is_https_request(self) -> bool:
+        return (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+
+    def _cookie_flags(self, max_age: int | None = None) -> str:
+        flags = "Path=/; HttpOnly; SameSite=Strict"
+        if self._is_https_request():
+            flags += "; Secure"
+        if max_age is not None:
+            flags += f"; Max-Age={int(max_age)}"
+        return flags
+
+    def _read_cookie(self, name: str) -> str:
+        raw_cookie = self.headers.get("Cookie") or ""
+        if not raw_cookie:
+            return ""
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw_cookie)
+            return cookie[name].value if name in cookie else ""
+        except Exception:
+            return ""
+
+    def _current_user(self) -> dict | None:
+        tok = self._read_cookie("briefify_session")
+        user_id = verify_session_token(tok)
+        if not user_id or is_session_revoked(tok):
+            return None
+        return get_user_by_id(user_id)
+
+    def _active_owner_with_guest_cookie(self, create_if_missing: bool = False) -> tuple[str, str | None]:
+        user = self._current_user()
+        if user:
+            return user["id"], None
+        guest_tok = self._read_cookie("briefify_guest")
+        guest_id = verify_guest_token(guest_tok)
+        if guest_id:
+            return guest_id, None
+        if create_if_missing:
+            new_id, new_tok = issue_guest_token()
+            return new_id, new_tok
+        return "guest-unissued-readonly", None
+
+    def _send_security_headers(
+        self,
+        csrf_token: str | None = None,
+        include_csp: bool = False,
+        session_cookie: str | None = None,
+        guest_cookie: str | None = None,
+    ) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "camera=(), geolocation=(), payment=(), usb=()")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Permitted-Cross-Domain-Policies", "none")
         self.send_header("X-Robots-Tag", "noindex, nofollow, noarchive")
+        if self._is_https_request():
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         if include_csp:
             self.send_header("Content-Security-Policy", _CSP_POLICY)
         if csrf_token:
             self.send_header("X-Briefify-CSRF", csrf_token)
-            self.send_header("Set-Cookie", f"briefify_csrf={csrf_token}; Path=/; HttpOnly; SameSite=Strict")
+            self.send_header("Set-Cookie", f"briefify_csrf={csrf_token}; {self._cookie_flags()}")
+        if guest_cookie:
+            self.send_header(
+                "Set-Cookie",
+                f"briefify_guest={guest_cookie}; {self._cookie_flags(max_age=GUEST_TTL_SECONDS)}",
+            )
+        if session_cookie is not None:
+            if session_cookie == "":
+                self.send_header("Set-Cookie", f"briefify_session=; {self._cookie_flags(max_age=0)}")
+            else:
+                self.send_header(
+                    "Set-Cookie",
+                    f"briefify_session={session_cookie}; {self._cookie_flags(max_age=SESSION_TTL_SECONDS)}",
+                )
 
     def _send_json(
         self,
         payload: dict,
         status: HTTPStatus = HTTPStatus.OK,
         csrf_token: str | None = None,
+        session_cookie: str | None = None,
+        guest_cookie: str | None = None,
     ) -> None:
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
-        self._send_security_headers(csrf_token=csrf_token, include_csp=False)
+        self._send_security_headers(
+            csrf_token=csrf_token,
+            include_csp=False,
+            session_cookie=session_cookie,
+            guest_cookie=guest_cookie,
+        )
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
-    def _check_rate_limit(self, sensitive: bool = False) -> bool:
-        limit = 25 if sensitive else 120
-        bucket_key = f"{self._client_ip()}:{'sens' if sensitive else 'api'}"
-        allowed, retry_after = _RATE_LIMITER.allow(bucket_key, limit=limit, window_sec=60.0)
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        try:
+            self._send_json({"error": "Request could not be processed."}, HTTPStatus(code))
+        except Exception:
+            try:
+                self._send_json({"error": "Request could not be processed."}, HTTPStatus.BAD_REQUEST)
+            except Exception:
+                pass
+
+    def _check_rate_limit(self, sensitive: bool = False, auth_endpoint: bool = False) -> bool:
+        limit = 10 if auth_endpoint else (25 if sensitive else 120)
+        scope = "auth" if auth_endpoint else ("sens" if sensitive else "api")
+        bucket_key = f"{self._client_ip()}:{scope}"
+        allowed, _ = _RATE_LIMITER.allow(bucket_key, limit=limit, window_sec=60.0)
         if not allowed:
             self._send_json(
                 {"error": "Rate limit exceeded. Please retry shortly."},
@@ -373,18 +758,8 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Cross-origin request denied."}, HTTPStatus.FORBIDDEN)
                     return False
 
+        # Strictly require custom X-Briefify-CSRF header on state-changing requests (never fallback to Cookie)
         token = (self.headers.get("X-Briefify-CSRF") or "").strip()
-        if not token:
-            raw_cookie = self.headers.get("Cookie") or ""
-            if raw_cookie:
-                cookie = SimpleCookie()
-                try:
-                    cookie.load(raw_cookie)
-                    if "briefify_csrf" in cookie:
-                        token = cookie["briefify_csrf"].value
-                except Exception:
-                    token = ""
-
         if not verify_csrf_token(token):
             self._send_json({"error": "Request integrity verification failed."}, HTTPStatus.FORBIDDEN)
             return False
@@ -435,14 +810,29 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype)
         csrf_tok = issue_csrf_token() if target.endswith(".html") else None
+        guest_tok = None
         if target.endswith(".html"):
             self.send_header("Cache-Control", "no-store")
-        self._send_security_headers(csrf_token=csrf_tok, include_csp=target.endswith(".html"))
+            _, guest_tok = self._active_owner_with_guest_cookie(create_if_missing=True)
+        self._send_security_headers(
+            csrf_token=csrf_tok,
+            include_csp=target.endswith(".html"),
+            guest_cookie=guest_tok,
+        )
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
     def do_GET(self) -> None:
+        try:
+            self._handle_get()
+        except Exception:
+            self._send_json(
+                {"error": "Request could not be processed."},
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+
+    def _handle_get(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/robots.txt":
             body = b"User-agent: *\nDisallow: /api/\nDisallow: /*.db$\nDisallow: /*.json$\nDisallow: /*.npz$\nDisallow: /*.py$\n"
@@ -462,6 +852,7 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
                 importlib.reload(_presets_mod)
             except Exception:
                 pass
+            _, guest_cookie = self._active_owner_with_guest_cookie(create_if_missing=True)
             self._send_json(
                 {
                     "presets": _presets_mod.SAMPLE_PRESETS,
@@ -470,6 +861,25 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
                     "brain": get_brain_info(),
                 },
                 csrf_token=issue_csrf_token(),
+                guest_cookie=guest_cookie,
+            )
+            return
+
+        if path == "/api/auth/me":
+            user = self._current_user()
+            guest_cookie = None
+            if not user:
+                _, guest_cookie = self._active_owner_with_guest_cookie(create_if_missing=True)
+            self._send_json(
+                {
+                    "user": user,
+                    "demoCredentials": {
+                        "email": DEMO_ACCOUNT_EMAIL,
+                        "password": DEMO_ACCOUNT_PASSWORD,
+                    },
+                },
+                csrf_token=issue_csrf_token(),
+                guest_cookie=guest_cookie,
             )
             return
 
@@ -477,18 +887,20 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             query_str = self.path.split("?", 1)[1] if "?" in self.path else ""
             params = parse_qs(query_str)
             search_q = params.get("q", [""])[0]
+            owner_id, guest_cookie = self._active_owner_with_guest_cookie(create_if_missing=True)
             try:
-                projects = list_projects(search_q)
+                projects = list_projects(search_q, owner_id=owner_id)
             except ValueError as err:
-                self._send_json({"error": str(err)}, HTTPStatus.BAD_REQUEST)
+                self._send_json({"error": str(err)}, HTTPStatus.BAD_REQUEST, guest_cookie=guest_cookie)
                 return
-            self._send_json({"projects": projects})
+            self._send_json({"projects": projects}, guest_cookie=guest_cookie)
             return
 
         if path.startswith("/api/projects/"):
             project_id = unquote(path[len("/api/projects/"):]).strip("/")
+            owner_id, _ = self._active_owner_with_guest_cookie(create_if_missing=False)
             try:
-                proj = get_project(project_id)
+                proj = get_project(project_id, owner_id=owner_id)
             except ValueError as err:
                 self._send_json({"error": str(err)}, HTTPStatus.BAD_REQUEST)
                 return
@@ -505,6 +917,15 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
         self._serve_static(path)
 
     def do_DELETE(self) -> None:
+        try:
+            self._handle_delete()
+        except Exception:
+            self._send_json(
+                {"error": "Request could not be processed."},
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+
+    def _handle_delete(self) -> None:
         if not self._check_rate_limit(sensitive=False):
             return
         if not self._verify_origin_and_csrf():
@@ -512,8 +933,9 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path.startswith("/api/projects/"):
             project_id = unquote(path[len("/api/projects/"):]).strip("/")
+            owner_id, _ = self._active_owner_with_guest_cookie(create_if_missing=False)
             try:
-                deleted = delete_project(project_id)
+                deleted = delete_project(project_id, owner_id=owner_id)
             except ValueError as err:
                 self._send_json({"error": str(err)}, HTTPStatus.BAD_REQUEST)
                 return
@@ -526,8 +948,18 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        try:
+            self._handle_post()
+        except Exception:
+            self._send_json(
+                {"error": "Request could not be processed."},
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+
+    def _handle_post(self) -> None:
+        is_auth = self.path in ("/api/auth/login", "/api/auth/register")
         is_sensitive = self.path in ("/api/learn", "/api/brain/reset")
-        if not self._check_rate_limit(sensitive=is_sensitive):
+        if not self._check_rate_limit(sensitive=is_sensitive, auth_endpoint=is_auth):
             return
         if not self._verify_origin_and_csrf():
             return
@@ -552,13 +984,62 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "JSON object expected."}, HTTPStatus.BAD_REQUEST)
             return
 
-        if self.path == "/api/projects":
+        if self.path == "/api/auth/register":
             try:
-                proj = upsert_project(data)
+                user = register_user(
+                    data.get("email", ""),
+                    data.get("displayName", ""),
+                    data.get("password", ""),
+                )
             except ValueError as err:
-                self._send_json({"error": str(err)}, HTTPStatus.BAD_REQUEST)
+                msg = str(err)
+                status = HTTPStatus.CONFLICT if "already exists" in msg else HTTPStatus.BAD_REQUEST
+                self._send_json({"error": msg}, status)
                 return
-            self._send_json({"project": proj, "projects": list_projects()})
+            revoke_session_token(self._read_cookie("briefify_session"))
+            sess_tok = issue_session_token(user["id"])
+            self._send_json({"user": user}, session_cookie=sess_tok)
+            return
+
+        if self.path == "/api/auth/login":
+            login_email = sanitize_plain_text(data.get("email", ""), max_len=190).lower()
+            locked, _ = _LOGIN_LOCKOUT.is_locked(login_email)
+            if locked:
+                self._send_json(
+                    {"error": "Too many failed login attempts. Please wait a minute and retry."},
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                )
+                return
+            user = authenticate_user(login_email, data.get("password", ""))
+            if not user:
+                _LOGIN_LOCKOUT.record_failure(login_email)
+                self._send_json({"error": "Invalid email or password."}, HTTPStatus.UNAUTHORIZED)
+                return
+            _LOGIN_LOCKOUT.clear(login_email)
+            revoke_session_token(self._read_cookie("briefify_session"))
+            sess_tok = issue_session_token(user["id"])
+            self._send_json({"user": user}, session_cookie=sess_tok)
+            return
+
+        if self.path == "/api/auth/logout":
+            revoke_session_token(self._read_cookie("briefify_session"))
+            self._send_json({"loggedOut": True}, session_cookie="")
+            return
+
+        if self.path == "/api/projects":
+            owner_id, guest_cookie = self._active_owner_with_guest_cookie(create_if_missing=True)
+            try:
+                proj = upsert_project(data, owner_id=owner_id)
+            except PermissionError:
+                self._send_json({"error": "Project not found"}, HTTPStatus.NOT_FOUND, guest_cookie=guest_cookie)
+                return
+            except ValueError as err:
+                self._send_json({"error": str(err)}, HTTPStatus.BAD_REQUEST, guest_cookie=guest_cookie)
+                return
+            self._send_json(
+                {"project": proj, "projects": list_projects(owner_id=owner_id)},
+                guest_cookie=guest_cookie,
+            )
             return
 
         if self.path == "/api/learn":

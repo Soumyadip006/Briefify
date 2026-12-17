@@ -763,7 +763,7 @@ STRICT RULES:
 
     endpoint = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key.strip())}"
+        "gemini-2.5-flash:generateContent"
     )
 
     payload = json.dumps(
@@ -784,7 +784,10 @@ STRICT RULES:
     req = urllib.request.Request(
         endpoint,
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key.strip(),
+        },
         method="POST",
     )
 
@@ -792,10 +795,9 @@ STRICT RULES:
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="ignore")[:200]
-        raise RuntimeError(f"Gemini API error ({exc.code}): {body}") from exc
-    except Exception as exc:
-        raise RuntimeError(f"Gemini request failed: {exc}") from exc
+        raise RuntimeError(f"Gemini API error ({exc.code})") from None
+    except Exception:
+        raise RuntimeError("Gemini request failed.") from None
 
     raw_text = (
         data.get("candidates", [{}])[0]

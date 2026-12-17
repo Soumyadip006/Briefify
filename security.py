@@ -24,18 +24,31 @@ from urllib.parse import unquote
 
 MAX_JSON_BODY_BYTES = 512 * 1024  # 512 KB hard cap for API payloads
 CSRF_TTL_SECONDS = 4 * 60 * 60
+SESSION_TTL_SECONDS = 24 * 60 * 60
+GUEST_TTL_SECONDS = 30 * 24 * 60 * 60
 
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,48}$")
+_GUEST_ID_RE = re.compile(r"^guest-[0-9a-f]{16,32}$")
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,120}\.[A-Za-z]{2,24}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _BASE64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/_-]{12,}={0,2})(?![A-Za-z0-9+/=_-])")
 _TOKEN_SPLIT_RE = re.compile(r"[\s,;\"'()<>]+")
 
+_COMMON_WEAK_PASSWORDS = frozenset({
+    "password", "password1", "password123", "12345678", "123456789", "1234567890",
+    "qwertyui", "qwerty123", "admin123", "letmein1", "welcome1", "changeme",
+    "iloveyou", "abc12345", "briefify", "00000000", "11111111",
+})
+
 _SECRET_PATTERNS = [
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
-    re.compile(r"\bsk-(?:live-|test-|proj-)?[0-9A-Za-z_-]{16,}\b"),
+    re.compile(r"\bsk-(?:ant-|live-|test-|proj-)?[0-9A-Za-z_-]{16,}\b"),
+    re.compile(r"\b(?:whsec|rk_live|rk_test)_[0-9A-Za-z]{16,}\b"),
     re.compile(r"\bgh[pousr]_[0-9A-Za-z]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+    re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s]+:[^@\s]+@[^\s]+", re.IGNORECASE),
     re.compile(r"-----BEGIN\s+[A-Z ]*PRIVATE\s+KEY-----"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._-]{16,}\b", re.IGNORECASE),
@@ -240,17 +253,208 @@ def verify_csrf_token(token: str | None, max_age_sec: int = CSRF_TTL_SECONDS) ->
     return hmac.compare_digest(sig_b64, expected_b64)
 
 
-class SlidingWindowRateLimiter:
-    """Thread-safe per-IP sliding-window request rate limiter."""
+def hash_password(password: str) -> str:
+    """Hash password with CSPRNG salt and scrypt KDF (`scrypt$salt_b64$dk_b64`)."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    salt_b64 = base64.urlsafe_b64encode(salt).decode("ascii").rstrip("=")
+    dk_b64 = base64.urlsafe_b64encode(dk).decode("ascii").rstrip("=")
+    return f"scrypt${salt_b64}${dk_b64}"
 
-    def __init__(self) -> None:
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify plaintext password against stored salted scrypt digest in constant time."""
+    if not password or not stored_hash or not isinstance(stored_hash, str):
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        return False
+    try:
+        salt_b64 = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
+        dk_b64 = parts[2] + ("=" * ((4 - len(parts[2]) % 4) % 4))
+        salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+        expected_dk = base64.urlsafe_b64decode(dk_b64.encode("ascii"))
+        candidate_dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=len(expected_dk))
+        return hmac.compare_digest(candidate_dk, expected_dk)
+    except Exception:
+        return False
+
+
+def issue_session_token(user_id: str, ttl_sec: int = SESSION_TTL_SECONDS) -> str:
+    """Issue HMAC-SHA256 signed session cookie token bound to `user_id` and expiration."""
+    exp = int(time.time()) + ttl_sec
+    nonce = secrets.token_urlsafe(16)
+    payload = f"{user_id}.{exp}.{nonce}".encode("ascii")
+    sig = hmac.new(_SERVER_HMAC_KEY, b"sess:" + payload, hashlib.sha256).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{user_id}.{exp}.{nonce}.{sig_b64}"
+
+
+def verify_session_token(token: str | None) -> str | None:
+    """Verify HMAC-SHA256 session cookie signature and expiry; return `user_id` or None."""
+    if not token or not isinstance(token, str):
+        return None
+    parts = token.strip().split(".")
+    if len(parts) != 4:
+        return None
+    user_id, exp_str, nonce, sig_b64 = parts
+    if not _USER_ID_RE.fullmatch(user_id) or not exp_str.isdigit() or not nonce or len(nonce) > 64:
+        return None
+    if int(time.time()) > int(exp_str):
+        return None
+    payload = f"{user_id}.{exp_str}.{nonce}".encode("ascii")
+    expected_sig = hmac.new(_SERVER_HMAC_KEY, b"sess:" + payload, hashlib.sha256).digest()
+    expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
+    if not hmac.compare_digest(sig_b64, expected_b64):
+        return None
+    return user_id
+
+
+def parse_session_expiry(token: str | None) -> int | None:
+    if not token or not isinstance(token, str):
+        return None
+    parts = token.strip().split(".")
+    if len(parts) == 4 and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+def token_digest(token: str) -> str:
+    """Return non-reversible SHA-256 hex digest of a session token for revocation storage."""
+    return hashlib.sha256(token.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def issue_guest_token(guest_id: str | None = None, ttl_sec: int = GUEST_TTL_SECONDS) -> tuple[str, str]:
+    """Issue a domain-separated HMAC-signed anonymous browser workspace cookie."""
+    gid = guest_id if (guest_id and _GUEST_ID_RE.fullmatch(guest_id)) else f"guest-{secrets.token_hex(12)}"
+    exp = int(time.time()) + ttl_sec
+    payload = f"{gid}.{exp}".encode("ascii")
+    sig = hmac.new(_SERVER_HMAC_KEY, b"guest:" + payload, hashlib.sha256).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return gid, f"{gid}.{exp}.{sig_b64}"
+
+
+def verify_guest_token(token: str | None) -> str | None:
+    """Verify anonymous guest workspace cookie; return isolated `guest-...` ID or None."""
+    if not token or not isinstance(token, str):
+        return None
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        return None
+    gid, exp_str, sig_b64 = parts
+    if not _GUEST_ID_RE.fullmatch(gid) or not exp_str.isdigit():
+        return None
+    if int(time.time()) > int(exp_str):
+        return None
+    payload = f"{gid}.{exp_str}".encode("ascii")
+    expected_sig = hmac.new(_SERVER_HMAC_KEY, b"guest:" + payload, hashlib.sha256).digest()
+    expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
+    if not hmac.compare_digest(sig_b64, expected_b64):
+        return None
+    return gid
+
+
+def sanitize_and_redact_structure(
+    obj: object,
+    max_depth: int = 5,
+    max_items: int = 200,
+    max_str_len: int = 4000,
+):
+    """Recursively validate payload strings against attacks and redact embedded secrets."""
+    if max_depth <= 0:
+        return None
+    if isinstance(obj, str):
+        cleaned = sanitize_plain_text(obj, max_len=max_str_len)
+        if cleaned and has_attack_payload(cleaned):
+            raise ValueError("Rejected unsafe payload content.")
+        return redact_secrets(cleaned)
+    if isinstance(obj, list):
+        return [
+            sanitize_and_redact_structure(item, max_depth=max_depth - 1, max_items=max_items, max_str_len=max_str_len)
+            for item in obj[:max_items]
+        ]
+    if isinstance(obj, dict):
+        cleaned_dict = {}
+        for idx, (k, v) in enumerate(obj.items()):
+            if idx >= max_items:
+                break
+            clean_key = sanitize_plain_text(k, max_len=64)
+            if not clean_key or has_attack_payload(clean_key, check_base64=False):
+                raise ValueError("Rejected unsafe field key.")
+            cleaned_dict[clean_key] = sanitize_and_redact_structure(
+                v, max_depth=max_depth - 1, max_items=max_items, max_str_len=max_str_len
+            )
+        return cleaned_dict
+    if isinstance(obj, (bool, int, float)) or obj is None:
+        return obj
+    return sanitize_plain_text(obj, max_len=max_str_len)
+
+
+def validate_email(raw: object) -> str:
+    cleaned = sanitize_plain_text(raw, max_len=190).lower()
+    if not _EMAIL_RE.fullmatch(cleaned) or has_attack_payload(cleaned, check_base64=False):
+        raise ValueError("Please enter a valid email address.")
+    return cleaned
+
+
+def validate_display_name(raw: object) -> str:
+    cleaned = sanitize_plain_text(raw, max_len=40)
+    if len(cleaned) < 2 or has_attack_payload(cleaned):
+        raise ValueError("Display name must be 2–40 safe characters.")
+    return cleaned
+
+
+def validate_password(raw: object, email: str = "", display_name: str = "") -> str:
+    pwd = str(raw if raw is not None else "")
+    if len(pwd) < 8 or len(pwd) > 128:
+        raise ValueError("Password must be between 8 and 128 characters.")
+    if "\x00" in pwd:
+        raise ValueError("Invalid characters in password.")
+    lowered = pwd.strip().lower()
+    if lowered in _COMMON_WEAK_PASSWORDS:
+        raise ValueError("Please choose a stronger password (avoid common passwords).")
+    if len(set(pwd)) < 4:
+        raise ValueError("Password must contain a mix of characters.")
+    local_part = email.split("@")[0].strip().lower() if email and "@" in email else ""
+    if email and lowered == email.strip().lower():
+        raise ValueError("Password must not match your email address.")
+    if local_part and len(local_part) >= 4 and lowered == local_part:
+        raise ValueError("Password must not match your email username.")
+    if display_name and len(display_name.strip()) >= 4 and lowered == display_name.strip().lower():
+        raise ValueError("Password must not match your display name.")
+    return pwd
+
+
+def restrict_file_permissions(path: str) -> None:
+    """Restrict sensitive local store files to owner read/write on POSIX hosts."""
+    if not path or not os.path.exists(path):
+        return
+    try:
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe bounded per-key sliding-window request rate limiter."""
+
+    def __init__(self, max_buckets: int = 10000) -> None:
         self._buckets: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
+        self._max_buckets = max_buckets
 
     def allow(self, key: str, limit: int, window_sec: float = 60.0) -> tuple[bool, int]:
         now = time.monotonic()
         cutoff = now - window_sec
         with self._lock:
+            if key not in self._buckets and len(self._buckets) >= self._max_buckets:
+                stale_keys = [k for k, dq in self._buckets.items() if not dq or dq[-1] < cutoff]
+                for k in stale_keys:
+                    del self._buckets[k]
+                if len(self._buckets) >= self._max_buckets:
+                    oldest_key = next(iter(self._buckets))
+                    del self._buckets[oldest_key]
             dq = self._buckets[key]
             while dq and dq[0] < cutoff:
                 dq.popleft()
@@ -259,3 +463,60 @@ class SlidingWindowRateLimiter:
                 return False, retry
             dq.append(now)
             return True, 0
+
+
+class FailedLoginTracker:
+    """Per-account temporary lockout tracker keyed by non-reversible HMAC email digest."""
+
+    def __init__(self, max_failures: int = 5, window_sec: float = 300.0, lockout_sec: float = 60.0) -> None:
+        self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._locked_until: dict[str, float] = {}
+        self._lock = threading.Lock()
+        self._max_failures = max_failures
+        self._window_sec = window_sec
+        self._lockout_sec = lockout_sec
+
+    def _acct_key(self, email: str) -> str:
+        norm = sanitize_plain_text(email, max_len=190).lower().encode("utf-8")
+        return hmac.new(_SERVER_HMAC_KEY, b"acct:" + norm, hashlib.sha256).hexdigest()
+
+    def is_locked(self, email: str) -> tuple[bool, int]:
+        if not email:
+            return False, 0
+        key = self._acct_key(email)
+        now = time.monotonic()
+        with self._lock:
+            until = self._locked_until.get(key, 0.0)
+            if until > now:
+                return True, max(1, int(math.ceil(until - now)))
+            self._locked_until.pop(key, None)
+            return False, 0
+
+    def record_failure(self, email: str) -> tuple[bool, int]:
+        if not email:
+            return False, 0
+        key = self._acct_key(email)
+        now = time.monotonic()
+        cutoff = now - self._window_sec
+        with self._lock:
+            if len(self._failures) > 5000:
+                self._failures.clear()
+                self._locked_until.clear()
+            dq = self._failures[key]
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            dq.append(now)
+            if len(dq) >= self._max_failures:
+                until = now + self._lockout_sec
+                self._locked_until[key] = until
+                dq.clear()
+                return True, int(self._lockout_sec)
+            return False, 0
+
+    def clear(self, email: str) -> None:
+        if not email:
+            return
+        key = self._acct_key(email)
+        with self._lock:
+            self._failures.pop(key, None)
+            self._locked_until.pop(key, None)

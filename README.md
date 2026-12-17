@@ -81,6 +81,17 @@ By default, the server starts at **`http://127.0.0.1:8000/`** (or the next free 
 
 ---
 
+## Demo Account (Hackathon Testing)
+
+Click the circular profile icon in the top-right header bar to open the Profile dialog (its credentials and a **1-Click Demo Login** button are displayed directly inside the website):
+
+- **Demo Email:** `supernova123@briefify.app`
+- **Demo Password:** `Obscura`
+
+Each registered user account (and the Demo account) has strictly isolated Saved Briefs backed by salted `scrypt` password hashes and `HttpOnly; SameSite=Strict` HMAC-SHA256 session cookies.
+
+---
+
 ## Frontend Development & Rebuilding
 
 Pre-built production assets live in `frontend/dist/`, so `python briefready.py` works immediately after installing Python dependencies.

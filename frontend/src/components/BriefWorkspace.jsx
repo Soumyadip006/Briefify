@@ -584,6 +584,9 @@ export default function BriefWorkspace({
                         <input
                           type="text"
                           className="inline-input"
+                          autoComplete="off"
+                          data-lpignore="true"
+                          data-1p-ignore="true"
                           value={titleDraft}
                           onChange={(e) => onTitleDraftChange?.(e.target.value)}
                           placeholder="Active brief title..."
@@ -618,6 +621,9 @@ export default function BriefWorkspace({
                         <input
                           type="text"
                           className="inline-input drawer-search-input"
+                          autoComplete="off"
+                          data-lpignore="true"
+                          data-1p-ignore="true"
                           value={savedSearchQuery}
                           onChange={(e) => onSavedSearchChange?.(e.target.value)}
                           placeholder="Search saved briefs..."

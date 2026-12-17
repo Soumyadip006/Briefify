@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2 } from 'lucide-react';
+import { CheckCircle2, User } from 'lucide-react';
 import RequestConsole from './components/RequestConsole';
 import BriefWorkspace from './components/BriefWorkspace';
+import AuthModal, { getUserInitials } from './components/AuthModal';
 import SpaceBackdrop from './components/SpaceBackdrop';
 import BriefiFyLogo3D from './components/BriefiFyLogo3D';
 import RocketLaunchIntro from './components/RocketLaunchIntro';
@@ -91,6 +92,12 @@ export default function App() {
   const [searchedProjects, setSearchedProjects] = useState(null);
   const [saveStatus, setSaveStatus] = useState('idle'); // 'idle' | 'saving' | 'saved'
   const [titleDraft, setTitleDraft] = useState('');
+  const [currentUser, setCurrentUser] = useState(null);
+  const [demoCredentials, setDemoCredentials] = useState({
+    email: 'supernova123@briefify.app',
+    password: 'Obscura',
+  });
+  const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [brief, setBrief] = useState({
     confirmedRequirements: [],
@@ -129,7 +136,11 @@ export default function App() {
     const buildInit = () => {
       const hdrs = { ...(options.headers || {}) };
       if (csrfTokenRef.current) hdrs['X-Briefify-CSRF'] = csrfTokenRef.current;
-      return { ...options, headers: hdrs };
+      return {
+        ...options,
+        credentials: options.credentials || 'same-origin',
+        headers: hdrs,
+      };
     };
     let resp = await fetch(url, buildInit());
     if (needsCsrf && resp.status === 403) {
@@ -275,15 +286,20 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const [presetsRes, projectsRes] = await Promise.all([
+        const [presetsRes, projectsRes, authRes] = await Promise.all([
           fetch('/api/presets'),
           fetch('/api/projects'),
+          fetch('/api/auth/me'),
         ]);
         const initialCsrf = presetsRes.headers.get('X-Briefify-CSRF');
         if (initialCsrf) csrfTokenRef.current = initialCsrf;
         const presetsData = await presetsRes.json();
         const projectsData = projectsRes.ok ? await projectsRes.json() : { projects: [] };
+        const authData = authRes.ok ? await authRes.json() : { user: null };
         if (cancelled) return;
+
+        setCurrentUser(authData.user || null);
+        if (authData.demoCredentials) setDemoCredentials(authData.demoCredentials);
 
         const loadedPresets = presetsData.presets || [];
         const savedList = projectsData.projects || [];
@@ -481,6 +497,58 @@ export default function App() {
       controller.abort();
     };
   }, [savedSearchQuery, projects]);
+
+  const reloadAccountWorkspace = async (nextUser, toastMessage) => {
+    clearTimeout(saveTimerRef.current);
+    suppressAutoSaveRef.current = true;
+    hasDirtyWorkRef.current = false;
+    setCurrentUser(nextUser || null);
+    setSavedSearchQuery('');
+    setSearchedProjects(null);
+    setDrawerOpen(false);
+    try {
+      localStorage.removeItem(ACTIVE_PROJECT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    const listRes = await fetch('/api/projects');
+    const listData = listRes.ok ? await listRes.json() : { projects: [] };
+    const savedList = listData.projects || [];
+    setProjects(savedList);
+    if (savedList.length > 0) {
+      const detailRes = await fetch(`/api/projects/${encodeURIComponent(savedList[0].id)}`);
+      if (detailRes.ok) {
+        const detailData = await detailRes.json();
+        if (detailData.project) {
+          applyLoadedProject(detailData.project);
+          if (toastMessage) showToast(toastMessage);
+          return;
+        }
+      }
+    }
+    handleNewBrief();
+    if (toastMessage) showToast(toastMessage);
+  };
+
+  const handleAuthRequest = async (mode, creds) => {
+    const endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/login';
+    const resp = await secureFetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(creds),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    await reloadAccountWorkspace(
+      data.user,
+      `Signed in as ${data.user?.displayName || data.user?.email}`
+    );
+  };
+
+  const handleLogout = async () => {
+    await secureFetch('/api/auth/logout', { method: 'POST' });
+    await reloadAccountWorkspace(null, 'Signed out cleanly');
+  };
 
   const handleSelectProject = async (projectId) => {
     if (!projectId) return;
@@ -1203,6 +1271,35 @@ export default function App() {
                 <p className="brand-tagline">Quote-verified project brief studio</p>
               </div>
             </div>
+
+            <button
+              type="button"
+              className={`top-auth-circle ${currentUser ? 'signed-in' : ''} ${
+                currentUser?.isDemo ? 'is-demo' : ''
+              }`}
+              title={
+                currentUser
+                  ? currentUser.isDemo
+                    ? 'DEMO Account'
+                    : `${currentUser.displayName} (${currentUser.email})`
+                  : 'Sign In / Demo Account'
+              }
+              aria-label="Open profile account"
+              onClick={() => {
+                soundFx.playSelectChime();
+                setAuthModalOpen(true);
+              }}
+            >
+              {!currentUser ? (
+                <User size={22} color="#5eead4" />
+              ) : currentUser.isDemo ? (
+                <span className="auth-circle-demo">DEMO</span>
+              ) : (
+                <span className="auth-circle-initials">
+                  {getUserInitials(currentUser.displayName, currentUser.email)}
+                </span>
+              )}
+            </button>
           </div>
         </header>
 
@@ -1212,7 +1309,6 @@ export default function App() {
             activePresetId={activePresetId}
             domainProfiles={domainProfiles}
             domainProfile={domainProfile}
-            brainInfo={brainInfo}
             inputText={inputText}
             analyzedText={analyzedText}
             isAnalyzing={isAnalyzing}
@@ -1320,6 +1416,15 @@ export default function App() {
         </main>
         </div>
       )}
+
+      <AuthModal
+        open={authModalOpen}
+        user={currentUser}
+        demoCredentials={demoCredentials}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthRequest={handleAuthRequest}
+        onLogout={handleLogout}
+      />
 
       {toast && (
         <div className="toast" role="status">

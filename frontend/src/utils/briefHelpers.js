@@ -344,6 +344,7 @@ export function formatSignOffHtml({
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
   <title>Client Sign-Off — ${escapeHtml(projectTitle)}</title>
   <style>
     @page { size: auto; margin: 16mm; }

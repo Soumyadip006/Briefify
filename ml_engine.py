@@ -25,6 +25,7 @@ from security import (
     contains_high_entropy_secret,
     has_attack_payload,
     redact_secrets,
+    restrict_file_permissions,
     sanitize_plain_text,
 )
 
@@ -353,6 +354,8 @@ class BriefMLClassifier:
         )
         with open(BRAIN_META_PATH, "w", encoding="utf-8") as f:
             json.dump(self.meta, f)
+        restrict_file_permissions(BRAIN_WEIGHTS_PATH)
+        restrict_file_permissions(BRAIN_META_PATH)
 
     def _load_brain(self) -> bool:
         try:
@@ -492,6 +495,7 @@ def _save_learned_memory(entries: list[dict]) -> None:
     trimmed = entries[-MAX_LEARNED_EXAMPLES:]
     with open(LEARNED_MEMORY_PATH, "w", encoding="utf-8") as f:
         json.dump(trimmed, f, indent=2)
+    restrict_file_permissions(LEARNED_MEMORY_PATH)
 
 
 def get_ml_model() -> BriefMLClassifier:
