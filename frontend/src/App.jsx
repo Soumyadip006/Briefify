@@ -305,7 +305,6 @@ export default function App() {
         if (Array.isArray(presetsData.domainProfiles)) setDomainProfiles(presetsData.domainProfiles);
         setProjects(savedList);
 
-        let restored = false;
         let lastActiveId = null;
         try {
           lastActiveId = localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY);
@@ -324,16 +323,8 @@ export default function App() {
             const detailData = await detailRes.json();
             if (detailData.project) {
               applyLoadedProject(detailData.project);
-              restored = true;
             }
           }
-        }
-
-        if (!restored && loadedPresets.length > 0) {
-          suppressAutoSaveRef.current = true;
-          setActivePresetId(loadedPresets[0].id);
-          setInputText(loadedPresets[0].text);
-          await runAnalysis(loadedPresets[0].text, true, false);
         }
       } catch (err) {
         if (!cancelled) setErrorMsg(`Could not load workspace data: ${err.message}`);
