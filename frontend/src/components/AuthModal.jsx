@@ -6,12 +6,12 @@ import {
   LogIn,
   LogOut,
   Mail,
-  ShieldCheck,
   Sparkles,
   User,
   UserPlus,
   X,
 } from 'lucide-react';
+import BriefiFyLogo3D from './BriefiFyLogo3D';
 import { soundFx } from '../utils/soundFx';
 
 export function getUserInitials(displayName = '', email = '') {
@@ -129,7 +129,7 @@ export default function AuthModal({
       <div className="auth-modal-card" role="dialog" aria-modal="true" aria-label="Profile Account">
         <div className="auth-modal-head">
           <div className="auth-modal-brand">
-            <ShieldCheck size={18} color="#2dd4bf" />
+            <BriefiFyLogo3D size={38} />
             <div>
               <h2 className="auth-modal-title">{user ? 'Your Profile' : 'Briefify Profile'}</h2>
               <p className="auth-modal-sub">

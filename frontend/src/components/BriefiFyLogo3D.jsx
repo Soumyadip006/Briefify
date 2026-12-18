@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 
-export default function BriefiFyLogo3D() {
+export default function BriefiFyLogo3D({ size = 46 }) {
   const hostRef = useRef(null);
   const hoverRef = useRef({ active: false, nx: 0, ny: 0 });
   const [fallbackSvg, setFallbackSvg] = useState(false);
@@ -24,7 +24,6 @@ export default function BriefiFyLogo3D() {
       return undefined;
     }
 
-    const size = 46;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(size, size);
     renderer.setClearColor(0x000000, 0);
@@ -106,12 +105,16 @@ export default function BriefiFyLogo3D() {
       ringMat.dispose();
       renderer.dispose();
     };
-  }, []);
+  }, [size]);
 
   if (fallbackSvg) {
     return (
-      <div className="briefify-logo-3d" aria-hidden="true">
-        <svg viewBox="0 0 46 46" width="44" height="44">
+      <div
+        className="briefify-logo-3d"
+        style={{ width: size, height: size }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 46 46" width={size - 2} height={size - 2}>
           <ellipse cx="23" cy="23" rx="18" ry="7" fill="none" stroke="#5eead4" strokeWidth="1.6" transform="rotate(-20 23 23)" />
           <polygon points="23,6 33,23 23,40 13,23" fill="#ff6eb4" stroke="#ffffff" strokeWidth="1.1" />
         </svg>
@@ -123,6 +126,7 @@ export default function BriefiFyLogo3D() {
     <div
       ref={hostRef}
       className="briefify-logo-3d"
+      style={size !== 46 ? { width: size, height: size } : undefined}
       aria-hidden="true"
       onMouseEnter={() => {
         hoverRef.current.active = true;

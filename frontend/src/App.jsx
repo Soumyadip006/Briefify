@@ -81,7 +81,6 @@ export default function App() {
   const [currentProjectTitle, setCurrentProjectTitle] = useState('');
   const [domainProfiles, setDomainProfiles] = useState([]);
   const [domainProfile, setDomainProfile] = useState('general');
-  const [brainInfo, setBrainInfo] = useState(null);
   const [resolvedHistory, setResolvedHistory] = useState([]);
   const [followUpText, setFollowUpText] = useState('');
   const [isAnalyzingFollowUp, setIsAnalyzingFollowUp] = useState(false);
@@ -240,7 +239,6 @@ export default function App() {
         setScopeCreep([]);
       }
       setBrief(data.brief);
-      if (data.brain) setBrainInfo(data.brain);
       if (data.warning) setErrorMsg(data.warning);
     } catch (err) {
       setErrorMsg(`Analysis failed: ${err.message}`);
@@ -305,7 +303,6 @@ export default function App() {
         const savedList = projectsData.projects || [];
         setPresets(loadedPresets);
         if (Array.isArray(presetsData.domainProfiles)) setDomainProfiles(presetsData.domainProfiles);
-        if (presetsData.brain) setBrainInfo(presetsData.brain);
         setProjects(savedList);
 
         let restored = false;
@@ -396,7 +393,6 @@ export default function App() {
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data?.brain) {
-          setBrainInfo(data.brain);
           if (data.brain.added > 0 && toastMsg) showToast(toastMsg);
           else if (fallbackMsg) showToast(fallbackMsg);
         }
@@ -708,7 +704,6 @@ export default function App() {
       const newCreep = Array.isArray(data.scope_creep) ? data.scope_creep : [];
       setContradictions((prev) => [...newContradictions, ...prev]);
       setScopeCreep((prev) => [...newCreep, ...prev]);
-      if (data.brain) setBrainInfo(data.brain);
       setFollowUpText('');
 
       if (newContradictions.length > 0 || newCreep.length > 0) {
@@ -1339,7 +1334,6 @@ export default function App() {
             resolvedHistory={resolvedHistory}
             contradictions={contradictions}
             scopeCreep={scopeCreep}
-            brainInfo={brainInfo}
             projects={projects}
             filteredProjects={searchedProjects !== null ? searchedProjects : projects}
             savedSearchQuery={savedSearchQuery}

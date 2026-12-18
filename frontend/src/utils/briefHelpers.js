@@ -442,6 +442,7 @@ export function downloadMarkdownFile(filename, markdownText) {
 
 export function printSignOffHtml(htmlContent) {
   const iframe = document.createElement('iframe');
+  iframe.setAttribute('sandbox', 'allow-same-origin allow-modals');
   iframe.style.position = 'fixed';
   iframe.style.right = '0';
   iframe.style.bottom = '0';

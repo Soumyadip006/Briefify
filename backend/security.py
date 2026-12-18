@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import math
 import os
 import re
@@ -30,6 +31,10 @@ GUEST_TTL_SECONDS = 30 * 24 * 60 * 60
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,48}$")
 _GUEST_ID_RE = re.compile(r"^guest-[0-9a-f]{16,32}$")
+_HOST_HEADER_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])(?::\d{1,5})?$",
+    re.IGNORECASE,
+)
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,120}\.[A-Za-z]{2,24}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _BASE64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/_-]{12,}={0,2})(?![A-Za-z0-9+/=_-])")
@@ -57,16 +62,24 @@ _SECRET_PATTERNS = [
 _SQLI_PATTERNS = [
     re.compile(r"\bunion\s+(?:all\s+)?select\b", re.IGNORECASE),
     re.compile(r"(?:'|\"|`)\s*(?:or|and)\s+(?:\d+\s*=\s*\d+|'[^']*'\s*=\s*'[^']*'|true|false)\b", re.IGNORECASE),
-    re.compile(r";\s*(?:drop|delete|truncate|alter|insert|update|exec|pragma|attach)\b", re.IGNORECASE),
-    re.compile(r"\b(?:sleep|benchmark|pg_sleep|sqlite_version|sqlite_master)\b\s*\(?", re.IGNORECASE),
-    re.compile(r"(?:'|\")\s*--\s*$", re.IGNORECASE),
+    re.compile(r";\s*(?:drop|delete|truncate|alter|insert|update|exec|pragma|attach|select|with)\b", re.IGNORECASE),
+    re.compile(r"\b(?:sleep|benchmark|pg_sleep|sqlite_version|sqlite_master|sqlite_schema|randomblob|load_extension)\b\s*\(?", re.IGNORECASE),
+    re.compile(r"(?:'|\"|;)\s*--", re.IGNORECASE),
     re.compile(r"/\*!?\d*.*?\*/", re.DOTALL),
 ]
 
 _XSS_PATTERNS = [
-    re.compile(r"<\s*/?\s*script\b", re.IGNORECASE),
-    re.compile(r"<\s*iframe\b", re.IGNORECASE),
-    re.compile(r"\bon(?:error|load|click|mouseover|focus|mouseenter)\s*=", re.IGNORECASE),
+    re.compile(r"<\s*/?\s*(?:script|iframe|embed|object)\b", re.IGNORECASE),
+    re.compile(r"<\s*svg\b[^>]*\bon[a-z]+\s*=", re.IGNORECASE),
+    re.compile(r"<\s*(?:meta\b[^>]*http-equiv|base\b[^>]*href)\s*=", re.IGNORECASE),
+    re.compile(
+        r"(?<![A-Za-z0-9_])on(?:abort|after|animation|before|begin|blur|canplay|change|click|close|contextmenu|"
+        r"copy|cut|dblclick|drag|drop|duration|ended|error|focus|form|gotpointer|hashchange|input|invalid|key|"
+        r"load|message|mouse|offline|online|page|paste|pause|play|pointer|popstate|progress|ratechange|reset|"
+        r"resize|scroll|search|seek|select|show|stalled|storage|submit|suspend|time|toggle|touch|transition|"
+        r"unload|volume|waiting|wheel)[a-z]*\s*=",
+        re.IGNORECASE,
+    ),
     re.compile(r"\b(?:javascript|vbscript|data:text/html)\s*:", re.IGNORECASE),
 ]
 
@@ -153,16 +166,23 @@ def _try_b64_decode(candidate: str) -> str | None:
 
 
 def decode_obfuscated_variants(text: str) -> list[str]:
-    """Extract URL-decoded and up-to-2-layer Base64-decoded strings for payload inspection."""
+    """Extract multi-pass URL, HTML-entity, and Base64-decoded strings for payload inspection."""
     variants: list[str] = []
     if not text or not isinstance(text, str):
         return variants
-    url_decoded = unquote(text)
-    if url_decoded != text:
-        variants.append(url_decoded)
+    bounded = text[:20000]
+    url_decoded = unquote(bounded)
+    double_url_decoded = unquote(url_decoded)
+    html_decoded = html.unescape(double_url_decoded)
+
+    seed_variants = []
+    for v in (url_decoded, double_url_decoded, html_decoded):
+        if v != bounded and v not in seed_variants:
+            seed_variants.append(v)
+    variants.extend(seed_variants)
 
     seen_tokens: set[str] = set()
-    frontier = [text] + ([url_decoded] if url_decoded != text else [])
+    frontier = [bounded] + seed_variants
     for _layer in range(2):
         next_frontier: list[str] = []
         for item in frontier:
@@ -179,6 +199,16 @@ def decode_obfuscated_variants(text: str) -> list[str]:
         if not frontier:
             break
     return variants
+
+
+def is_valid_host_header(host: str | None) -> bool:
+    """Validate HTTP Host header syntax to reject smuggling or path/control characters."""
+    if not host or not isinstance(host, str):
+        return True
+    cleaned = host.strip()
+    if not cleaned or len(cleaned) > 255:
+        return False
+    return bool(_HOST_HEADER_RE.fullmatch(cleaned))
 
 
 def has_attack_payload(text: str, check_base64: bool = True) -> bool:

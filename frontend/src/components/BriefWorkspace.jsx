@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   ChevronsUp,
   Copy,
-  Cpu,
   FileDown,
   Flag,
   FolderKanban,
@@ -261,7 +260,6 @@ export default function BriefWorkspace({
   resolvedHistory = [],
   contradictions = [],
   scopeCreep = [],
-  brainInfo = null,
   projects = [],
   filteredProjects = null,
   savedSearchQuery = '',
@@ -820,13 +818,6 @@ export default function BriefWorkspace({
                   </div>
                 )}
               </div>
-
-              <span className="count-pill" style={{ background: clarity.bg, color: clarity.fg, border: `1px solid ${clarity.border}` }}>
-                {clarity.score}%
-              </span>
-              <span className="count-pill" style={{ background: 'rgba(45,212,191,0.14)', color: '#5eead4', border: '1px solid rgba(45,212,191,0.36)' }}>
-                {confirmedRequirements.length}
-              </span>
             </div>
           </div>
 
@@ -1121,26 +1112,6 @@ export default function BriefWorkspace({
                   </li>
                 ))}
               </ul>
-            </div>
-          )}
-
-          {brainInfo && (brainInfo.learnedCount > 0 || brainInfo.userCorrectionCount > 0) && (
-            <div className="brain-margin-strip">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 700, color: '#a5b4fc' }}>
-                <Cpu size={12} color="#818cf8" />
-                <span>
-                  Active ML Brain: {brainInfo.userCorrectionCount || 0} user corrections • {brainInfo.learnedCount || 0} total learned
-                </span>
-              </div>
-              {brainInfo.classMargins && Object.keys(brainInfo.classMargins).length > 0 && (
-                <div className="brain-margins-row">
-                  {Object.entries(brainInfo.classMargins).slice(0, 6).map(([cls, val]) => (
-                    <span key={cls} className="margin-chip">
-                      {cls.replace('-functionality', '').replace('-ambiguous', '')}: {Math.round(val * 100)}%
-                    </span>
-                  ))}
-                </div>
-              )}
             </div>
           )}
 

@@ -16,9 +16,14 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 from collections import Counter
 from datetime import datetime, timezone
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
 from training_data import TRAINING_CORPUS
 from security import (
@@ -36,7 +41,6 @@ except ImportError:
     np = None
     HAS_NUMPY = False
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BRAIN_WEIGHTS_PATH = os.path.join(BASE_DIR, "brief_brain.npz")
 BRAIN_META_PATH = os.path.join(BASE_DIR, "brief_brain_meta.json")
 LEARNED_MEMORY_PATH = os.path.join(BASE_DIR, "learned_memory.json")

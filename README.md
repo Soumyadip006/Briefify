@@ -69,14 +69,14 @@ pip install -r requirements.txt
 
 ### 3. Start Briefify
 ```bash
-python briefready.py
+python run.py
 ```
 
 By default, the server starts at **`http://127.0.0.1:8000/`** (or the next free port in `8000–8019`) and automatically opens in your default browser.
 
 > If you prefer not to auto-launch a browser tab, run:
 > ```bash
-> python briefready.py --no-browser
+> python run.py --no-browser
 > ```
 
 ---
@@ -94,23 +94,23 @@ Each registered user account (and the Demo account) has strictly isolated Saved 
 
 ## Frontend Development & Rebuilding
 
-Pre-built production assets live in `frontend/dist/`, so `python briefready.py` works immediately after installing Python dependencies.
+Pre-built production assets live in `frontend/dist/`, so `python run.py` works immediately after installing Python dependencies.
 
-If you edit anything inside `frontend/src/`, rebuild the bundle before running `briefready.py`:
+If you edit anything inside `frontend/src/`, rebuild the bundle before running `run.py`:
 
 ```bash
 cd frontend
 npm install
 npm run build
 cd ..
-python briefready.py
+python run.py
 ```
 
 To run the Vite hot-reload dev server (`http://localhost:5173`, automatically proxying `/api` requests to `http://127.0.0.1:8000`):
 
 ```bash
 # Terminal 1 (Backend API on port 8000)
-python briefready.py --port 8000 --no-browser
+python run.py --port 8000 --no-browser
 
 # Terminal 2 (Vite Dev Server)
 cd frontend
@@ -122,10 +122,10 @@ npm run dev
 
 ## Retraining the ML Brain (Optional)
 
-Pre-trained model artifacts (`brief_brain.npz` and `brief_brain_meta.json`) ship with the repository. To run 5-fold stratified cross-validation and regenerate the base model weights from `training_data.py`:
+Pre-trained model artifacts (`backend/brief_brain.npz` and `backend/brief_brain_meta.json`) ship with the repository. To run 5-fold stratified cross-validation and regenerate the base model weights from `backend/training_data.py`:
 
 ```bash
-python train_brain.py
+python backend/train_brain.py
 ```
 
 ---
@@ -146,17 +146,20 @@ python train_brain.py
 
 ```text
 Briefify/
-├── briefready.py          # HTTP server, REST API routes, SQLite persistence & security headers
-├── analyzer.py            # Quote-verified deterministic rules, domain profiles & thread diffing
-├── ml_engine.py           # Hybrid TF-IDF Softmax + Cosine Prototype ML classifier & active learning
-├── security.py            # HMAC-SHA256 integrity, Shannon entropy leak guard, Base64/SQLi checks & rate limits
-├── training_data.py       # 1,082-sample labeled training corpus across 8 brief/ambiguity classes
-├── train_brain.py         # 5-fold stratified CV training & artifact exporter
-├── presets.py             # Built-in sample client requests across domains
-├── requirements.txt       # Python dependency (numpy)
-├── brief_brain.npz        # Pre-trained classifier weights
-├── brief_brain_meta.json  # Vocabulary & CV metrics metadata
-└── frontend/              # React 19 + Three.js + Vite source and built dist/ assets
+├── run.py                  # Top-level launcher (run `python run.py` to start the app)
+├── requirements.txt        # Python dependency (numpy)
+├── backend/
+│   ├── __init__.py             # Backend package marker
+│   ├── briefready.py           # HTTP server, REST API routes, SQLite persistence & security headers
+│   ├── analyzer.py             # Quote-verified deterministic rules, domain profiles & thread diffing
+│   ├── ml_engine.py            # Hybrid TF-IDF Softmax + Cosine Prototype ML classifier & active learning
+│   ├── security.py             # HMAC-SHA256 integrity, Shannon entropy leak guard, Base64/SQLi checks & rate limits
+│   ├── training_data.py        # 1,082-sample labeled training corpus across 8 brief/ambiguity classes
+│   ├── train_brain.py          # 5-fold stratified CV training & artifact exporter
+│   ├── presets.py              # Built-in sample client requests across domains
+│   ├── brief_brain.npz         # Pre-trained classifier weights
+│   └── brief_brain_meta.json   # Vocabulary & CV metrics metadata
+└── frontend/                   # React 19 + Three.js + Vite source and built dist/ assets
 ```
 
 ---
@@ -179,4 +182,4 @@ Briefify/
 
 - **Port `8000` already in use:** Passing `--port 8000` or starting normally automatically selects the next available port up to `8019` and prints the exact URL (`BriefReady running at http://127.0.0.1:<port>/`).
 - **Missing `numpy`:** Ensure your virtual environment is activated and run `pip install -r requirements.txt` (if `numpy` is unavailable, `ml_engine.py` safely falls back without crashing, while full ML classification uses `numpy`).
-- **Blank page or missing frontend assets:** Run `cd frontend && npm install && npm run build`, then restart `python briefready.py`.
+- **Blank page or missing frontend assets:** Run `cd frontend && npm install && npm run build`, then restart `python run.py`.

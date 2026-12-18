@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from collections import defaultdict
+
+_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
 
 from analyzer import analyze_client_request, calculate_clarity_score, is_quote_verified
 from ml_engine import CLASSES, BriefMLClassifier, HAS_NUMPY

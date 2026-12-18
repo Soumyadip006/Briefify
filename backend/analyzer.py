@@ -1,9 +1,15 @@
 """Deterministic rule-based NLP analyzer and optional Gemini 2.5 Flash client for BriefReady."""
 import json
+import os
 import re
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BACKEND_DIR not in sys.path:
+    sys.path.insert(0, _BACKEND_DIR)
 
 from ml_engine import get_suppressed_filler_quotes, ml_extract_supplementary_findings
 

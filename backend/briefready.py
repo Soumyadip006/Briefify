@@ -15,6 +15,7 @@ import os
 import re
 import socket
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -24,6 +25,11 @@ from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(BASE_DIR)
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
 
 from analyzer import (
     DOMAIN_PROFILES,
@@ -52,6 +58,7 @@ from security import (
     issue_csrf_token,
     issue_guest_token,
     issue_session_token,
+    is_valid_host_header,
     parse_session_expiry,
     redact_secrets,
     restrict_file_permissions,
@@ -69,8 +76,7 @@ from security import (
 )
 import presets as _presets_mod
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-FRONTEND_DIST = os.path.join(BASE_DIR, "frontend", "dist")
+FRONTEND_DIST = os.path.join(ROOT_DIR, "frontend", "dist")
 PROJECTS_DB_PATH = os.path.join(BASE_DIR, "projects_store.db")
 _DB_LOCK = threading.Lock()
 _RATE_LIMITER = SlidingWindowRateLimiter()
@@ -749,7 +755,11 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
         return True
 
     def _verify_origin_and_csrf(self) -> bool:
-        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        raw_host = self.headers.get("Host")
+        if raw_host is not None and not is_valid_host_header(raw_host):
+            self._send_json({"error": "Invalid Host header."}, HTTPStatus.FORBIDDEN)
+            return False
+        host_hdr = (raw_host or "").strip().lower()
         for hdr_name in ("Origin", "Referer"):
             raw_hdr = (self.headers.get(hdr_name) or "").strip()
             if raw_hdr and raw_hdr.lower() != "null":
@@ -783,7 +793,8 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             return
 
         if not os.path.isfile(target):
-            if trimmed.lower().endswith(_SENSITIVE_PROBE_EXTS) or trimmed.lower().startswith("api/"):
+            low = trimmed.lower()
+            if low.endswith(_SENSITIVE_PROBE_EXTS) or low.startswith(("api/", "backend/", ".git")):
                 self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
                 return
             target = os.path.join(dist_real, "index.html")
@@ -957,8 +968,9 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             )
 
     def _handle_post(self) -> None:
-        is_auth = self.path in ("/api/auth/login", "/api/auth/register")
-        is_sensitive = self.path in ("/api/learn", "/api/brain/reset")
+        path = self.path.split("?", 1)[0]
+        is_auth = path in ("/api/auth/login", "/api/auth/register")
+        is_sensitive = path in ("/api/learn", "/api/brain/reset", "/api/analyze", "/api/analyze/followup")
         if not self._check_rate_limit(sensitive=is_sensitive, auth_endpoint=is_auth):
             return
         if not self._verify_origin_and_csrf():
@@ -974,6 +986,12 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Payload size out of bounds."}, status)
             return
 
+        if length > 0:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json({"error": "Content-Type application/json required."}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                return
+
         body = self.rfile.read(length).decode("utf-8", errors="replace")
         try:
             data = json.loads(body) if body else {}
@@ -984,7 +1002,7 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "JSON object expected."}, HTTPStatus.BAD_REQUEST)
             return
 
-        if self.path == "/api/auth/register":
+        if path == "/api/auth/register":
             try:
                 user = register_user(
                     data.get("email", ""),
@@ -1001,7 +1019,7 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             self._send_json({"user": user}, session_cookie=sess_tok)
             return
 
-        if self.path == "/api/auth/login":
+        if path == "/api/auth/login":
             login_email = sanitize_plain_text(data.get("email", ""), max_len=190).lower()
             locked, _ = _LOGIN_LOCKOUT.is_locked(login_email)
             if locked:
@@ -1021,12 +1039,12 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             self._send_json({"user": user}, session_cookie=sess_tok)
             return
 
-        if self.path == "/api/auth/logout":
+        if path == "/api/auth/logout":
             revoke_session_token(self._read_cookie("briefify_session"))
             self._send_json({"loggedOut": True}, session_cookie="")
             return
 
-        if self.path == "/api/projects":
+        if path == "/api/projects":
             owner_id, guest_cookie = self._active_owner_with_guest_cookie(create_if_missing=True)
             try:
                 proj = upsert_project(data, owner_id=owner_id)
@@ -1042,7 +1060,7 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if self.path == "/api/learn":
+        if path == "/api/learn":
             raw_examples = data.get("examples")
             if raw_examples is None and data.get("text") and data.get("label"):
                 raw_examples = [data]
@@ -1071,24 +1089,29 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             self._send_json({"brain": brain})
             return
 
-        if self.path == "/api/brain/reset":
+        if path == "/api/brain/reset":
             brain = reset_learned_memory()
             self._send_json({"brain": brain})
             return
 
-        if self.path == "/api/analyze/followup":
+        if path == "/api/analyze/followup":
             existing_brief = data.get("existingBrief") or data.get("existing_brief") or {}
-            previous_text = str(
+            if not isinstance(existing_brief, dict):
+                self._send_json({"error": "existingBrief must be a JSON object."}, HTTPStatus.BAD_REQUEST)
+                return
+            previous_text = sanitize_plain_text(
                 data.get("previousText")
                 if data.get("previousText") is not None
-                else (data.get("previous_text") or "")
+                else (data.get("previous_text") or ""),
+                max_len=50000,
             )
-            followup_text = str(
+            followup_text = sanitize_plain_text(
                 data.get("followupText")
                 if data.get("followupText") is not None
-                else (data.get("followup_text") or "")
+                else (data.get("followup_text") or ""),
+                max_len=50000,
             )
-            if not followup_text.strip():
+            if not followup_text:
                 self._send_json({"error": "followupText must not be empty."}, HTTPStatus.BAD_REQUEST)
                 return
 
@@ -1120,7 +1143,7 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if self.path != "/api/analyze":
+        if path != "/api/analyze":
             self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
             return
 
