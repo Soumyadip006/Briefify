@@ -813,6 +813,10 @@ class BriefReadyHandler(BaseHTTPRequestHandler):
             ctype = "text/css; charset=utf-8"
         elif target.endswith(".html"):
             ctype = "text/html; charset=utf-8"
+        elif target.endswith(".svg"):
+            ctype = "image/svg+xml"
+        elif target.endswith(".ico"):
+            ctype = "image/x-icon"
         elif not ctype:
             ctype = "application/octet-stream"
 

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#191638" />
+      <stop offset="100%" stop-color="#060913" />
+    </radialGradient>
+    <linearGradient id="prismLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff8ec7" />
+      <stop offset="100%" stop-color="#ff499e" />
+    </linearGradient>
+    <linearGradient id="prismRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f43f8e" />
+      <stop offset="100%" stop-color="#831843" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bgGlow)" />
+  <ellipse
+    cx="32"
+    cy="33"
+    rx="24"
+    ry="8.5"
+    fill="none"
+    stroke="#5eead4"
+    stroke-width="2.6"
+    transform="rotate(-22 32 33)"
+  />
+  <polygon points="32,9 18,32 32,55" fill="url(#prismLeft)" />
+  <polygon points="32,9 46,32 32,55" fill="url(#prismRight)" />
+  <polygon points="32,9 18,32 46,32" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="1" />
+  <polygon points="32,9 46,32 32,55 18,32" fill="none" stroke="#fbcfe8" stroke-width="1.3" />
+</svg>
